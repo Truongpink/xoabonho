@@ -101,48 +101,106 @@ private enum InventoryError: LocalizedError {
     }
 }
 
+private struct AppInventorySnapshot {
+    let apps: [InstalledApp]
+    let diagnostics: String
+}
+
 private enum AppInventory {
-    static func load() -> Result<[InstalledApp], InventoryError> {
+    // LSApplicationWorkspace lives in this private framework. The project does
+    // not link it, so load it before resolving the Objective-C runtime class.
+    private static let launchServicesFramework: UnsafeMutableRawPointer? = {
+        dlopen(
+            "/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
+            RTLD_NOW | RTLD_GLOBAL
+        )
+    }()
+
+    static func load() -> Result<AppInventorySnapshot, InventoryError> {
+        guard launchServicesFramework != nil else {
+            let reason = dlerror().map { String(cString: $0) } ?? "không rõ nguyên nhân"
+            return .failure(.unavailable("Không nạp được MobileCoreServices: \(reason)"))
+        }
+
         guard let workspaceClass = NSClassFromString("LSApplicationWorkspace"),
               let defaultMethod = class_getClassMethod(workspaceClass, NSSelectorFromString("defaultWorkspace")) else {
-            return .failure(.unavailable("LaunchServices không cung cấp giao diện liệt kê ứng dụng trên thiết bị này."))
+            return .failure(.unavailable("Đã nạp MobileCoreServices nhưng không tìm thấy LSApplicationWorkspace.defaultWorkspace."))
         }
+
         typealias DefaultIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
         let defaultIMP = unsafeBitCast(method_getImplementation(defaultMethod), to: DefaultIMP.self)
         guard let workspace = defaultIMP(workspaceClass, NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject else {
-            return .failure(.unavailable("Không khởi tạo được LaunchServices workspace."))
-        }
-        // Try both LaunchServices inventory selectors; entitlement access remains device-dependent.
-        var proxies: [NSObject]?
-        for selectorName in ["allApplications", "allInstalledApplications"] {
-            let selector = NSSelectorFromString(selectorName)
-            guard workspace.responds(to: selector),
-                  let result = workspace.perform(selector)?.takeUnretainedValue() as? [NSObject],
-                  !result.isEmpty else { continue }
-            proxies = result
-            break
-        }
-        guard let proxies, !proxies.isEmpty else {
-            return .failure(.unavailable("LaunchServices không trả về ứng dụng nào. Cần xác minh quyền liệt kê ứng dụng của bản TrollStore trên iOS 16.3."))
+            return .failure(.unavailable("LaunchServices đã nạp nhưng không tạo được defaultWorkspace."))
         }
 
-        let apps = proxies.compactMap { proxy -> InstalledApp? in
-            func string(_ selectorName: String) -> String? {
-                let selector = NSSelectorFromString(selectorName)
-                guard proxy.responds(to: selector),
-                      let value = proxy.perform(selector)?.takeUnretainedValue() else { return nil }
-                return value as? String
-            }
-            let bundleID = string("bundleIdentifier") ?? string("applicationIdentifier")
-            guard let bundleID, !bundleID.isEmpty else { return nil }
-            let name = string("localizedName") ?? string("itemName") ?? bundleID
-            let version = string("shortVersionString") ?? "Không rõ"
-            let containerSelector = NSSelectorFromString("dataContainerURL")
-            let container = proxy.responds(to: containerSelector)
-                ? proxy.perform(containerSelector)?.takeUnretainedValue() as? URL : nil
-            return InstalledApp(name: name, bundleID: bundleID, version: version, containerURL: container)
+        var proxies: [AnyObject] = []
+        var usedSelector = ""
+        var availableSelectors: [String] = []
+        for selectorName in ["allInstalledApplications", "allApplications"] {
+            let selector = NSSelectorFromString(selectorName)
+            guard workspace.responds(to: selector) else { continue }
+            availableSelectors.append(selectorName)
+            guard let value = workspace.perform(selector)?.takeUnretainedValue(),
+                  let returned = value as? [AnyObject],
+                  !returned.isEmpty else { continue }
+            proxies = returned
+            usedSelector = selectorName
+            break
         }
-        return .success(apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
+
+        guard !proxies.isEmpty else {
+            let available = availableSelectors.isEmpty ? "không có selector liệt kê nào" : availableSelectors.joined(separator: ", ")
+            return .failure(.unavailable("MobileCoreServices đã nạp; workspace hoạt động; selector: \(available); số proxy trả về: 0. Có thể bị giới hạn quyền/trạng thái LaunchServices."))
+        }
+
+        var parsedBundleIDs = 0
+        var parsedNames = 0
+        var parsedContainers = 0
+
+        let apps = proxies.compactMap { proxy -> InstalledApp? in
+            guard let object = proxy as? NSObject else { return nil }
+
+            func value(_ selectorName: String, argument: Bool = false) -> AnyObject? {
+                let selector = NSSelectorFromString(selectorName)
+                guard object.responds(to: selector) else { return nil }
+                let result = argument
+                    ? object.perform(selector, with: nil)
+                    : object.perform(selector)
+                return result?.takeUnretainedValue()
+            }
+
+            func string(_ selectorName: String) -> String? {
+                guard let raw = value(selectorName) as? String, !raw.isEmpty else { return nil }
+                return raw
+            }
+
+            let bundleID = string("bundleIdentifier") ?? string("applicationIdentifier")
+            guard let bundleID else { return nil }
+            parsedBundleIDs += 1
+
+            // iOS 11+ uses localizedNameForContext:; the old localizedName
+            // no-argument getter is retained only as a compatibility fallback.
+            let name = (value("localizedNameForContext:", argument: true) as? String)
+                ?? string("localizedName")
+                ?? string("itemName")
+                ?? bundleID
+            if name != bundleID { parsedNames += 1 }
+
+            let rawContainer = value("dataContainerURL") ?? value("containerURL")
+            let containerURL = (rawContainer as? URL) ?? (rawContainer as? NSURL).map { $0 as URL }
+            if containerURL != nil { parsedContainers += 1 }
+
+            let version = string("shortVersionString") ?? "Không rõ"
+            return InstalledApp(name: name, bundleID: bundleID, version: version, containerURL: containerURL)
+        }
+
+        guard !apps.isEmpty else {
+            return .failure(.unavailable("LaunchServices trả về \(proxies.count) proxy qua \(usedSelector), nhưng không đọc được bundle identifier hợp lệ nào."))
+        }
+
+        let diagnostics = "LaunchServices: đã nạp · Selector: \(usedSelector) · Proxy: \(proxies.count) · Bundle ID: \(parsedBundleIDs) · Tên app đọc được: \(parsedNames) · Container URL: \(parsedContainers)"
+        let sorted = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return .success(AppInventorySnapshot(apps: sorted, diagnostics: diagnostics))
     }
 }
 
@@ -221,12 +279,10 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
 
     private func loadApps() {
         switch AppInventory.load() {
-        case .success(let result):
-            apps = result
-            filtered = result
-            status.text = result.isEmpty
-                ? "LaunchServices trả về danh sách rỗng. Có thể ứng dụng chưa được cấp quyền liệt kê."
-                : "Phát hiện \(result.count) ứng dụng. Chọn app rồi nhấn Quét chi tiết."
+        case .success(let snapshot):
+            apps = snapshot.apps
+            filtered = snapshot.apps
+            status.text = "Phát hiện \(snapshot.apps.count) ứng dụng. Chọn app rồi nhấn Quét chi tiết.\n\(snapshot.diagnostics)"
             updateEmptyState()
             table.reloadData()
         case .failure(let error):
