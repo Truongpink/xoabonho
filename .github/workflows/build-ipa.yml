@@ -3,12 +3,13 @@ name: Build TrollStore IPA
 on:
   workflow_dispatch:
 
+# Serialize release numbering so concurrent runs cannot reuse a Xoabonho tag.
 concurrency:
-  group: xoabonho-ipa-build
+  group: xoabonho-ipa-release
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -17,6 +18,49 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Prepare release identity
+        id: release_meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LATEST=$(gh release list --limit 1000 --json tagName --jq '
+            [.[].tagName
+              | select(test("^xoabonho-[0-9]+$"))
+              | sub("^xoabonho-"; "")
+              | tonumber
+            ] | max // 0
+          ')
+          NEXT=$((LATEST + 1))
+
+          # Avoid reusing an existing release or a tag left by a partially
+          # completed earlier run.
+          while true; do
+            TAG="xoabonho-$NEXT"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              NEXT=$((NEXT + 1))
+              continue
+            fi
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+              NEXT=$((NEXT + 1))
+              continue
+            fi
+            break
+          done
+
+          IPA_NAME="xoabonho$NEXT.ipa"
+          {
+            echo "tag=$TAG"
+            echo "version=$NEXT"
+            echo "ipa_name=$IPA_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: $TAG"
+          echo "IPA filename: $IPA_NAME"
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -51,21 +95,67 @@ jobs:
           /usr/bin/ditto "$APP_PATH" "$RUNNER_TEMP/package/Payload/Xoabonho.app"
           cd "$RUNNER_TEMP/package"
 
-          IPA_NAME="xoabonho${GITHUB_RUN_NUMBER}.ipa"
-          IPA_PATH="$GITHUB_WORKSPACE/$IPA_NAME"
-          /usr/bin/zip -qry "$IPA_PATH" Payload
+          /usr/bin/zip -qry "$RUNNER_TEMP/xoabonho.ipa" Payload
 
-          test -s "$IPA_PATH"
-          /usr/bin/unzip -t "$IPA_PATH"
-          /usr/bin/unzip -Z1 "$IPA_PATH" > "$RUNNER_TEMP/ipa-contents.txt"
+          test -s "$RUNNER_TEMP/xoabonho.ipa"
+          /usr/bin/unzip -t "$RUNNER_TEMP/xoabonho.ipa"
+          /usr/bin/unzip -Z1 "$RUNNER_TEMP/xoabonho.ipa" > "$RUNNER_TEMP/ipa-contents.txt"
           /usr/bin/grep -Fqx 'Payload/Xoabonho.app/Info.plist' "$RUNNER_TEMP/ipa-contents.txt"
 
-          echo "Created $IPA_NAME"
+      - name: Name versioned IPA
+        id: package
+        env:
+          IPA_NAME: ${{ steps.release_meta.outputs.ipa_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA_PATH="$RUNNER_TEMP/$IPA_NAME"
+          cp "$RUNNER_TEMP/xoabonho.ipa" "$IPA_PATH"
+          test -s "$IPA_PATH"
+          /usr/bin/unzip -t "$IPA_PATH"
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "Packaged $IPA_NAME"
 
-      - name: Upload IPA Artifact
+      - name: Upload IPA to GitHub Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: xoabonho${{ github.run_number }}.ipa
-          path: xoabonho${{ github.run_number }}.ipa
+          name: ${{ steps.release_meta.outputs.ipa_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish the same IPA to GitHub Releases
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release_meta.outputs.tag }}
+          VERSION: ${{ steps.release_meta.outputs.version }}
+          IPA_PATH: ${{ steps.package.outputs.ipa_path }}
+          IPA_NAME: ${{ steps.release_meta.outputs.ipa_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$IPA_PATH"
+
+          gh release create "$TAG" "$IPA_PATH" \
+            --title "Xoabonho $VERSION" \
+            --notes "TrollStore IPA build $VERSION for iOS 16.3+. Install with TrollStore."
+
+          DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$IPA_NAME"
+          RELEASE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+          {
+            echo "## Xoabonho IPA ready"
+            echo ""
+            echo "**File:** `$IPA_NAME`"
+            echo ""
+            echo "[Download IPA directly]($DOWNLOAD_URL)"
+            echo ""
+            echo "[Open release page]($RELEASE_URL)"
+            echo ""
+            echo "The same IPA was also uploaded to GitHub Actions Artifacts."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Published $TAG as $IPA_NAME"
+          echo "Direct IPA: $DOWNLOAD_URL"
