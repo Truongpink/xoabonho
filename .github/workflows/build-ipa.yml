@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -37,21 +37,32 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package IPA for TrollStore
+      - name: Package versioned IPA for TrollStore
         run: |
           set -euo pipefail
           APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Xoabonho.app"
+          IPA_NAME="xoabonho${GITHUB_RUN_NUMBER}.ipa"
           test -d "$APP_PATH"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$APP_PATH" "$RUNNER_TEMP/ipa/Payload/Xoabonho.app"
           cd "$RUNNER_TEMP/ipa"
-          /usr/bin/zip -qry "$GITHUB_WORKSPACE/xoabonho.ipa" Payload
-          test -s "$GITHUB_WORKSPACE/xoabonho.ipa"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/$IPA_NAME" Payload
+          test -s "$GITHUB_WORKSPACE/$IPA_NAME"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
 
-      - name: Upload IPA
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xoabonho-ipa
-          path: xoabonho.ipa
+          name: Xoabonho-TrollStore-IPA
+          path: ${{ github.workspace }}/${{ env.IPA_NAME }}
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish IPA to GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: xoabonho-${{ github.run_number }}
+          name: xoabonho ${{ github.run_number }}
+          generate_release_notes: true
+          files: ${{ github.workspace }}/${{ env.IPA_NAME }}
