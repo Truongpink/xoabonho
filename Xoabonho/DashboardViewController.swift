@@ -1,0 +1,131 @@
+import UIKit
+import Mach
+
+final class DashboardViewController: UITabBarController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        viewControllers = [
+            UINavigationController(rootViewController: StorageViewController()),
+            UINavigationController(rootViewController: CacheViewController()),
+            UINavigationController(rootViewController: MemoryViewController())
+        ]
+    }
+}
+
+private func makeLabel(_ text: String, size: CGFloat = 17, weight: UIFont.Weight = .regular) -> UILabel {
+    let label = UILabel()
+    label.text = text
+    label.font = .systemFont(ofSize: size, weight: weight)
+    label.numberOfLines = 0
+    label.translatesAutoresizingMaskIntoConstraints = false
+    return label
+}
+
+private func makeScreen(title: String, tab: String, symbol: String) -> UIViewController {
+    let vc = UIViewController()
+    vc.title = title
+    vc.view.backgroundColor = .systemGroupedBackground
+    vc.tabBarItem = UITabBarItem(title: tab, image: UIImage(systemName: symbol), selectedImage: nil)
+    return vc
+}
+
+final class StorageViewController: UIViewController {
+    private let details = makeLabel("Đang đọc dung lượng…", size: 18, weight: .medium)
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Dung lượng"
+        tabBarItem = UITabBarItem(title: "Dung lượng", image: UIImage(systemName: "internaldrive"), selectedImage: nil)
+        view.backgroundColor = .systemGroupedBackground
+        let refresh = UIButton(type: .system)
+        refresh.setTitle("Làm mới", for: .normal)
+        refresh.addTarget(self, action: #selector(load), for: .touchUpInside)
+        let stack = UIStackView(arrangedSubviews: [makeLabel("Tổng quan bộ nhớ", size: 24, weight: .bold), details, refresh,
+            makeLabel("Ứng dụng chỉ hiển thị số liệu mà iOS cho phép truy cập. Không tự ý xoá dữ liệu cá nhân.", size: 14)])
+        stack.axis = .vertical
+        stack.spacing = 18
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 28)
+        ])
+        load()
+    }
+
+    @objc private func load() {
+        do {
+            let values = try URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+            let total = values.volumeTotalCapacity.map(Int64.init)
+            let free = values.volumeAvailableCapacityForImportantUsage
+            guard let total, let free else {
+                details.text = "iOS chưa cung cấp đủ dữ liệu dung lượng trên thiết bị này."
+                return
+            }
+            details.text = "Tổng dung lượng: \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))\nKhả dụng cho tác vụ quan trọng: \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file))"
+        } catch {
+            details.text = "Không đọc được dung lượng: \(error.localizedDescription)"
+        }
+    }
+}
+
+final class CacheViewController: UIViewController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Cache"
+        tabBarItem = UITabBarItem(title: "Cache", image: UIImage(systemName: "trash"), selectedImage: nil)
+        view.backgroundColor = .systemGroupedBackground
+        let label = makeLabel("Bản đầu tiên chỉ kiểm kê cache thuộc chính ứng dụng này. Cache của Facebook, TikTok, Zalo và ứng dụng khác đang được bảo vệ cho đến khi xác minh được quyền truy cập container trên iOS 16.3 + TrollStore. Không có thao tác xoá dữ liệu ứng dụng khác ở bản này.", size: 16)
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 28)
+        ])
+    }
+}
+
+final class MemoryViewController: UIViewController {
+    private let details = makeLabel("Đang đo bộ nhớ tiến trình…", size: 18, weight: .medium)
+    private var timer: Timer?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "RAM"
+        tabBarItem = UITabBarItem(title: "RAM", image: UIImage(systemName: "memorychip"), selectedImage: nil)
+        view.backgroundColor = .systemGroupedBackground
+        let refresh = UIButton(type: .system)
+        refresh.setTitle("Cập nhật số liệu", for: .normal)
+        refresh.addTarget(self, action: #selector(refreshStats), for: .touchUpInside)
+        let stack = UIStackView(arrangedSubviews: [makeLabel("Theo dõi bộ nhớ", size: 24, weight: .bold), details, refresh,
+            makeLabel("iOS tự quản lý RAM toàn hệ thống. Ứng dụng không ép đóng app khác và không tuyên bố đã giải phóng RAM nếu không đo được.", size: 14)])
+        stack.axis = .vertical
+        stack.spacing = 18
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 28)
+        ])
+        refreshStats()
+    }
+
+    @objc private func refreshStats() {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else {
+            details.text = "Không đọc được mức sử dụng RAM của tiến trình."
+            return
+        }
+        let used = ByteCountFormatter.string(fromByteCount: Int64(info.resident_size), countStyle: .memory)
+        let available = os_proc_available_memory()
+        details.text = "RAM tiến trình đang chiếm: \(used)\nBộ nhớ hệ thống ước tính còn khả dụng: \(ByteCountFormatter.string(fromByteCount: Int64(available), countStyle: .memory))\nMemory Pressure: dữ liệu hệ thống chi tiết chưa được bật trong bản nền."
+    }
+}
