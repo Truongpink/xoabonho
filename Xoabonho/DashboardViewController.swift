@@ -1,5 +1,6 @@
 import UIKit
 import Mach
+import os
 
 final class DashboardViewController: UITabBarController {
     override func viewDidLoad() {
@@ -88,7 +89,6 @@ final class CacheViewController: UIViewController {
 
 final class MemoryViewController: UIViewController {
     private let details = makeLabel("Đang đo bộ nhớ tiến trình…", size: 18, weight: .medium)
-    private var timer: Timer?
 
     override func viewDidLoad() {
         super.viewDidLoad()
