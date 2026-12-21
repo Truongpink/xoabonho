@@ -6,25 +6,28 @@ import ObjectiveC.runtime
 final class DashboardViewController: UITabBarController {
     override func viewDidLoad() {
         super.viewDidLoad()
-        configureTabBarAppearance()
-
         let storage = StorageViewController()
         let cache = CacheViewController()
         let memory = MemoryViewController()
         let storageNavigation = UINavigationController(rootViewController: storage)
         let cacheNavigation = UINavigationController(rootViewController: cache)
         let memoryNavigation = UINavigationController(rootViewController: memory)
-        storageNavigation.tabBarItem = storage.tabBarItem
-        cacheNavigation.tabBarItem = cache.tabBarItem
-        memoryNavigation.tabBarItem = memory.tabBarItem
+        storageNavigation.tabBarItem = UITabBarItem(title: "Dung lượng", image: UIImage(systemName: "internaldrive"), selectedImage: nil)
+        cacheNavigation.tabBarItem = UITabBarItem(title: "Cache", image: UIImage(systemName: "trash"), selectedImage: nil)
+        memoryNavigation.tabBarItem = UITabBarItem(title: "RAM", image: UIImage(systemName: "memorychip"), selectedImage: nil)
+        storageNavigation.navigationBar.prefersLargeTitles = false
+        cacheNavigation.navigationBar.prefersLargeTitles = false
+        memoryNavigation.navigationBar.prefersLargeTitles = false
         viewControllers = [storageNavigation, cacheNavigation, memoryNavigation]
+        selectedIndex = 0
+        configureTabBarAppearance()
     }
 
     private func configureTabBarAppearance() {
         let appearance = UITabBarAppearance()
         appearance.configureWithDefaultBackground()
         appearance.backgroundColor = .systemBackground
-        let normalColor = UIColor.label.withAlphaComponent(0.78)
+        let normalColor = UIColor.secondaryLabel
         let selectedColor = UIColor.systemBlue
         for item in [appearance.stackedLayoutAppearance, appearance.inlineLayoutAppearance, appearance.compactInlineLayoutAppearance] {
             item.normal.iconColor = normalColor
@@ -36,6 +39,7 @@ final class DashboardViewController: UITabBarController {
         tabBar.scrollEdgeAppearance = appearance
         tabBar.tintColor = selectedColor
         tabBar.unselectedItemTintColor = normalColor
+        tabBar.isTranslucent = false
     }
 }
 
@@ -108,10 +112,18 @@ private enum AppInventory {
         guard let workspace = defaultIMP(workspaceClass, NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject else {
             return .failure(.unavailable("Không khởi tạo được LaunchServices workspace."))
         }
-        let allSelector = NSSelectorFromString("allApplications")
-        guard workspace.responds(to: allSelector),
-              let proxies = workspace.perform(allSelector)?.takeUnretainedValue() as? [NSObject] else {
-            return .failure(.unavailable("Không thể lấy danh sách ứng dụng từ LaunchServices."))
+        // Try both LaunchServices inventory selectors; entitlement access remains device-dependent.
+        var proxies: [NSObject]?
+        for selectorName in ["allApplications", "allInstalledApplications"] {
+            let selector = NSSelectorFromString(selectorName)
+            guard workspace.responds(to: selector),
+                  let result = workspace.perform(selector)?.takeUnretainedValue() as? [NSObject],
+                  !result.isEmpty else { continue }
+            proxies = result
+            break
+        }
+        guard let proxies, !proxies.isEmpty else {
+            return .failure(.unavailable("LaunchServices không trả về ứng dụng nào. Cần xác minh quyền liệt kê ứng dụng của bản TrollStore trên iOS 16.3."))
         }
 
         let apps = proxies.compactMap { proxy -> InstalledApp? in
@@ -180,6 +192,8 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
         super.viewDidLoad()
         title = "Cache"
         tabBarItem = UITabBarItem(title: "Cache", image: UIImage(systemName: "trash"), selectedImage: nil)
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "‹ Trở về", style: .plain, target: self, action: #selector(returnToPreviousTab))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeCacheScreen))
         view.backgroundColor = .systemGroupedBackground
         search.placeholder = "Tìm ứng dụng"
         search.delegate = self
@@ -209,13 +223,49 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
         case .success(let result):
             apps = result
             filtered = result
-            status.text = "Phát hiện \(result.count) ứng dụng. Chọn app rồi nhấn Quét chi tiết."
+            status.text = result.isEmpty
+                ? "LaunchServices trả về danh sách rỗng. Có thể ứng dụng chưa được cấp quyền liệt kê."
+                : "Phát hiện \(result.count) ứng dụng. Chọn app rồi nhấn Quét chi tiết."
+            updateEmptyState()
             table.reloadData()
         case .failure(let error):
             apps = []
             filtered = []
-            status.text = (error.localizedDescription) + " Danh sách ứng dụng chưa thể xác minh trên thiết bị này."
+            status.text = error.localizedDescription
+            updateEmptyState(message: error.localizedDescription)
             table.reloadData()
+        }
+    }
+
+    private func updateEmptyState(message: String? = nil) {
+        guard filtered.isEmpty else {
+            table.backgroundView = nil
+            return
+        }
+        let label = makeLabel(message ?? (search.text?.isEmpty == false
+            ? "Không tìm thấy ứng dụng phù hợp."
+            : "Không phát hiện ứng dụng nào. Kiểm tra quyền LaunchServices trên bản cài TrollStore."), size: 14)
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        label.translatesAutoresizingMaskIntoConstraints = true
+        table.backgroundView = label
+    }
+
+    @objc private func returnToPreviousTab() {
+        if let navigationController, navigationController.viewControllers.count > 1 {
+            navigationController.popViewController(animated: true)
+        } else {
+            tabBarController?.selectedIndex = 0
+        }
+    }
+
+    @objc private func closeCacheScreen() {
+        if presentingViewController != nil {
+            dismiss(animated: true)
+        } else if let navigationController, navigationController.viewControllers.count > 1 {
+            navigationController.popToRootViewController(animated: true)
+        } else {
+            tabBarController?.selectedIndex = 0
         }
     }
 
@@ -278,6 +328,7 @@ extension CacheViewController: UISearchBarDelegate {
         filtered = searchText.isEmpty ? apps : apps.filter {
             $0.name.localizedCaseInsensitiveContains(searchText) || $0.bundleID.localizedCaseInsensitiveContains(searchText)
         }
+        updateEmptyState()
         table.reloadData()
     }
 }
