@@ -133,7 +133,8 @@ private enum AppInventory {
                       let value = proxy.perform(selector)?.takeUnretainedValue() else { return nil }
                 return value as? String
             }
-            guard let bundleID = string("applicationIdentifier"), !bundleID.isEmpty else { return nil }
+            let bundleID = string("bundleIdentifier") ?? string("applicationIdentifier")
+            guard let bundleID, !bundleID.isEmpty else { return nil }
             let name = string("localizedName") ?? string("itemName") ?? bundleID
             let version = string("shortVersionString") ?? "Không rõ"
             let containerSelector = NSSelectorFromString("dataContainerURL")
