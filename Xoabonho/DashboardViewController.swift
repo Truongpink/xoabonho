@@ -89,21 +89,29 @@ private struct InstalledApp {
     let containerURL: URL?
 }
 
+private enum InventoryError: LocalizedError {
+    case unavailable(String)
+    var errorDescription: String? {
+        if case .unavailable(let message) = self { return message }
+        return "Không thể đọc danh sách ứng dụng."
+    }
+}
+
 private enum AppInventory {
-    static func load() -> Result<[InstalledApp], String> {
+    static func load() -> Result<[InstalledApp], InventoryError> {
         guard let workspaceClass = NSClassFromString("LSApplicationWorkspace"),
               let defaultMethod = class_getClassMethod(workspaceClass, NSSelectorFromString("defaultWorkspace")) else {
-            return .failure("LaunchServices không cung cấp giao diện liệt kê ứng dụng trên thiết bị này.")
+            return .failure(.unavailable("LaunchServices không cung cấp giao diện liệt kê ứng dụng trên thiết bị này."))
         }
         typealias DefaultIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
         let defaultIMP = unsafeBitCast(method_getImplementation(defaultMethod), to: DefaultIMP.self)
         guard let workspace = defaultIMP(workspaceClass, NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject else {
-            return .failure("Không khởi tạo được LaunchServices workspace.")
+            return .failure(.unavailable("Không khởi tạo được LaunchServices workspace."))
         }
         let allSelector = NSSelectorFromString("allApplications")
         guard workspace.responds(to: allSelector),
               let proxies = workspace.perform(allSelector)?.takeUnretainedValue() as? [NSObject] else {
-            return .failure("Không thể lấy danh sách ứng dụng từ LaunchServices.")
+            return .failure(.unavailable("Không thể lấy danh sách ứng dụng từ LaunchServices."))
         }
 
         let apps = proxies.compactMap { proxy -> InstalledApp? in
@@ -203,10 +211,10 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
             filtered = result
             status.text = "Phát hiện \(result.count) ứng dụng. Chọn app rồi nhấn Quét chi tiết."
             table.reloadData()
-        case .failure(let reason):
+        case .failure(let error):
             apps = []
             filtered = []
-            status.text = reason + " Danh sách ứng dụng chưa thể xác minh trên thiết bị này."
+            status.text = (error.localizedDescription) + " Danh sách ứng dụng chưa thể xác minh trên thiết bị này."
             table.reloadData()
         }
     }
