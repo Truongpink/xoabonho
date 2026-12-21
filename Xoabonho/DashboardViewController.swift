@@ -6,6 +6,8 @@ final class DashboardViewController: UITabBarController {
     override func viewDidLoad() {
         super.viewDidLoad()
 
+        configureTabBarAppearance()
+
         let storage = StorageViewController()
         let cache = CacheViewController()
         let memory = MemoryViewController()
@@ -19,6 +21,31 @@ final class DashboardViewController: UITabBarController {
         memoryNavigation.tabBarItem = memory.tabBarItem
 
         viewControllers = [storageNavigation, cacheNavigation, memoryNavigation]
+    }
+
+    private func configureTabBarAppearance() {
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        appearance.backgroundColor = .systemBackground
+
+        let normalColor = UIColor.secondaryLabel
+        let selectedColor = UIColor.systemBlue
+
+        for itemAppearance in [
+            appearance.stackedLayoutAppearance,
+            appearance.inlineLayoutAppearance,
+            appearance.compactInlineLayoutAppearance
+        ] {
+            itemAppearance.normal.iconColor = normalColor
+            itemAppearance.normal.titleTextAttributes = [.foregroundColor: normalColor]
+            itemAppearance.selected.iconColor = selectedColor
+            itemAppearance.selected.titleTextAttributes = [.foregroundColor: selectedColor]
+        }
+
+        tabBar.standardAppearance = appearance
+        tabBar.scrollEdgeAppearance = appearance
+        tabBar.tintColor = selectedColor
+        tabBar.unselectedItemTintColor = normalColor
     }
 }
 
@@ -92,7 +119,7 @@ final class CacheViewController: UIViewController {
         view.backgroundColor = .systemGroupedBackground
 
         let label = makeLabel(
-            "Bản đầu tiên chỉ kiểm kê cache thuộc chính ứng dụng này. Cache của Facebook, TikTok, Zalo và ứng dụng khác đang được bảo vệ cho đến khi xác minh được quyền truy cập container trên iOS 16.3 + TrollStore. Không có thao tác xoá dữ liệu ứng dụng khác ở bản này.",
+            "Bản hiện tại chưa có khả năng liệt kê và đọc cache của các ứng dụng khác. Việc cài bằng TrollStore không tự chứng minh rằng ứng dụng có quyền truy cập mọi container. Xoabonho sẽ chỉ hiển thị số liệu khi đọc được dữ liệu thực tế; không tự ý xoá dữ liệu cá nhân hoặc dữ liệu chưa phân loại.",
             size: 16
         )
         view.addSubview(label)
