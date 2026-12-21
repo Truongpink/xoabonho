@@ -1,14 +1,12 @@
 name: Build TrollStore IPA
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Xoabonho/**"
-      - "Resources/**"
-      - "Xoabonho.xcodeproj/**"
-      - ".github/workflows/build-ipa.yml"
   workflow_dispatch:
+
+# Keep version allocation sequential when multiple manual builds are requested.
+concurrency:
+  group: xoabonho-ipa-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -16,53 +14,143 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Prepare release identity
+        id: release_meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LATEST=$(gh release list --limit 1000 --json tagName --jq '
+            [.[].tagName
+              | select(test("^xoabonho-[0-9]+$"))
+              | sub("^xoabonho-"; "")
+              | tonumber
+            ] | max // 0
+          ')
+          NEXT=$((LATEST + 1))
+
+          # Do not reuse a release or a tag left by an earlier incomplete run.
+          while true; do
+            TAG="xoabonho-$NEXT"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              NEXT=$((NEXT + 1))
+              continue
+            fi
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+              NEXT=$((NEXT + 1))
+              continue
+            fi
+            break
+          done
+
+          IPA_NAME="xoabonho$NEXT.ipa"
+          {
+            echo "tag=$TAG"
+            echo "version=$NEXT"
+            echo "ipa_name=$IPA_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: $TAG"
+          echo "IPA filename: $IPA_NAME"
+
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Build unsigned iOS app
+      - name: Build unsigned iOS app (TrollStore package)
+        shell: bash
         run: |
           set -euo pipefail
+
           xcodebuild \
             -project Xoabonho.xcodeproj \
             -scheme Xoabonho \
             -configuration Release \
             -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
+            -destination "generic/platform=iOS" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            IPHONEOS_DEPLOYMENT_TARGET=16.3 \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package versioned IPA for TrollStore
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Xoabonho.app"
+          test -d "$APP_PATH"
+          test -s "$APP_PATH/Info.plist"
+
+          MINIMUM_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist")
+          echo "Built app minimum iOS version: $MINIMUM_OS"
+          test "$MINIMUM_OS" = "16.3"
+
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          /usr/bin/ditto "$APP_PATH" "$RUNNER_TEMP/package/Payload/Xoabonho.app"
+          cd "$RUNNER_TEMP/package"
+          /usr/bin/zip -qry "$RUNNER_TEMP/xoabonho.ipa" Payload
+
+          test -s "$RUNNER_TEMP/xoabonho.ipa"
+          /usr/bin/unzip -t "$RUNNER_TEMP/xoabonho.ipa"
+          /usr/bin/unzip -l "$RUNNER_TEMP/xoabonho.ipa" | grep -q 'Payload/Xoabonho.app/Info.plist'
+
+      - name: Name versioned IPA
+        id: package
+        env:
+          IPA_NAME: ${{ steps.release_meta.outputs.ipa_name }}
+        shell: bash
         run: |
           set -euo pipefail
-          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Xoabonho.app"
-          IPA_NAME="xoabonho${GITHUB_RUN_NUMBER}.ipa"
-          test -d "$APP_PATH"
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          ditto "$APP_PATH" "$RUNNER_TEMP/ipa/Payload/Xoabonho.app"
-          cd "$RUNNER_TEMP/ipa"
-          /usr/bin/zip -qry "$GITHUB_WORKSPACE/$IPA_NAME" Payload
-          test -s "$GITHUB_WORKSPACE/$IPA_NAME"
-          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+          IPA_PATH="$RUNNER_TEMP/$IPA_NAME"
+          cp "$RUNNER_TEMP/xoabonho.ipa" "$IPA_PATH"
+          test -s "$IPA_PATH"
+          /usr/bin/unzip -t "$IPA_PATH"
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "Packaged $IPA_NAME"
 
-      - name: Upload IPA artifact
+      - name: Upload IPA to GitHub Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Xoabonho-TrollStore-IPA
-          path: ${{ github.workspace }}/${{ env.IPA_NAME }}
+          name: ${{ steps.release_meta.outputs.ipa_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish IPA to GitHub Release
-        if: github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: xoabonho-${{ github.run_number }}
-          name: xoabonho ${{ github.run_number }}
-          generate_release_notes: true
-          files: ${{ github.workspace }}/${{ env.IPA_NAME }}
+      - name: Publish the same IPA to GitHub Releases
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release_meta.outputs.tag }}
+          IPA_PATH: ${{ steps.package.outputs.ipa_path }}
+          IPA_NAME: ${{ steps.release_meta.outputs.ipa_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$IPA_PATH"
+
+          gh release create "$TAG" "$IPA_PATH" \
+            --title "Xoabonho ${{ steps.release_meta.outputs.version }}" \
+            --notes "TrollStore IPA build ${{ steps.release_meta.outputs.version }}. Install with TrollStore."
+
+          DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$IPA_NAME"
+          RELEASE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+          {
+            echo "## Xoabonho IPA ready"
+            echo ""
+            echo "**File:** `$IPA_NAME`"
+            echo ""
+            echo "[Download IPA directly]($DOWNLOAD_URL)"
+            echo ""
+            echo "[Open release page]($RELEASE_URL)"
+            echo ""
+            echo "The same IPA was also uploaded to GitHub Actions Artifacts."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Published $TAG as $IPA_NAME"
+          echo "Direct IPA: $DOWNLOAD_URL"
