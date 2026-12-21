@@ -107,8 +107,7 @@ private struct AppInventorySnapshot {
 }
 
 private enum AppInventory {
-    // LSApplicationWorkspace lives in this private framework. The project does
-    // not link it, so load it before resolving the Objective-C runtime class.
+    // LSApplicationWorkspace lives in this private framework.
     private static let launchServicesFramework: UnsafeMutableRawPointer? = {
         dlopen(
             "/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
@@ -124,33 +123,66 @@ private enum AppInventory {
 
         guard let workspaceClass = NSClassFromString("LSApplicationWorkspace"),
               let defaultMethod = class_getClassMethod(workspaceClass, NSSelectorFromString("defaultWorkspace")) else {
-            return .failure(.unavailable("Đã nạp MobileCoreServices nhưng không tìm thấy LSApplicationWorkspace.defaultWorkspace."))
+            return .failure(.unavailable("Không tìm thấy LSApplicationWorkspace.defaultWorkspace sau khi nạp framework."))
         }
 
         typealias DefaultIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
         let defaultIMP = unsafeBitCast(method_getImplementation(defaultMethod), to: DefaultIMP.self)
         guard let workspace = defaultIMP(workspaceClass, NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject else {
-            return .failure(.unavailable("LaunchServices đã nạp nhưng không tạo được defaultWorkspace."))
+            return .failure(.unavailable("Không tạo được LaunchServices workspace."))
         }
 
+        // AltList (opa334) uses this block-enumeration API for installed apps,
+        // collecting application types 0 and 1. This is a separate code path
+        // from allApplications/allInstalledApplications, which returned zero
+        // proxies on the user's iOS 16.3 device.
+        let enumerationSelector = NSSelectorFromString("enumerateApplicationsOfType:block:")
+        var type0Count = 0
+        var type1Count = 0
         var proxies: [AnyObject] = []
-        var usedSelector = ""
-        var availableSelectors: [String] = []
-        for selectorName in ["allInstalledApplications", "allApplications"] {
-            let selector = NSSelectorFromString(selectorName)
-            guard workspace.responds(to: selector) else { continue }
-            availableSelectors.append(selectorName)
-            guard let value = workspace.perform(selector)?.takeUnretainedValue(),
-                  let returned = value as? [AnyObject],
-                  !returned.isEmpty else { continue }
-            proxies = returned
-            usedSelector = selectorName
-            break
+        var enumerationAvailable = workspace.responds(to: enumerationSelector)
+
+        if enumerationAvailable,
+           let method = class_getInstanceMethod(workspaceClass, enumerationSelector) {
+            typealias EnumerateIMP = @convention(c) (AnyObject, Selector, UInt, AnyObject) -> Void
+            let enumerateIMP = unsafeBitCast(method_getImplementation(method), to: EnumerateIMP.self)
+
+            let type0Block: @convention(block) (AnyObject) -> Void = { proxy in
+                proxies.append(proxy)
+                type0Count += 1
+            }
+            enumerateIMP(workspace, enumerationSelector, 0, unsafeBitCast(type0Block, to: AnyObject.self))
+
+            let type1Block: @convention(block) (AnyObject) -> Void = { proxy in
+                proxies.append(proxy)
+                type1Count += 1
+            }
+            enumerateIMP(workspace, enumerationSelector, 1, unsafeBitCast(type1Block, to: AnyObject.self))
+        }
+
+        var usedSelector = enumerationAvailable && !proxies.isEmpty
+            ? "enumerateApplicationsOfType:block: (0 + 1)"
+            : ""
+
+        // Keep the documented array-returning selectors as a fallback.
+        if proxies.isEmpty {
+            for selectorName in ["allInstalledApplications", "allApplications"] {
+                let selector = NSSelectorFromString(selectorName)
+                guard workspace.responds(to: selector),
+                      let value = workspace.perform(selector)?.takeUnretainedValue(),
+                      let returned = value as? [AnyObject],
+                      !returned.isEmpty else { continue }
+                proxies = returned
+                usedSelector = selectorName
+                break
+            }
         }
 
         guard !proxies.isEmpty else {
-            let available = availableSelectors.isEmpty ? "không có selector liệt kê nào" : availableSelectors.joined(separator: ", ")
-            return .failure(.unavailable("MobileCoreServices đã nạp; workspace hoạt động; selector: \(available); số proxy trả về: 0. Có thể bị giới hạn quyền/trạng thái LaunchServices."))
+            let enumerationStatus = enumerationAvailable
+                ? "enumerateApplicationsOfType:block: có nhưng trả về 0"
+                : "enumerateApplicationsOfType:block: không có"
+            return .failure(.unavailable("LaunchServices hoạt động nhưng không liệt kê được ứng dụng. \(enumerationStatus); type 0: \(type0Count); type 1: \(type1Count); allInstalledApplications/allApplications: 0 proxy. Cần kiểm tra quyền truy cập LaunchServices trên bản TrollStore."))
         }
 
         var parsedBundleIDs = 0
@@ -178,8 +210,6 @@ private enum AppInventory {
             guard let bundleID else { return nil }
             parsedBundleIDs += 1
 
-            // iOS 11+ uses localizedNameForContext:; the old localizedName
-            // no-argument getter is retained only as a compatibility fallback.
             let name = (value("localizedNameForContext:", argument: true) as? String)
                 ?? string("localizedName")
                 ?? string("itemName")
@@ -198,7 +228,7 @@ private enum AppInventory {
             return .failure(.unavailable("LaunchServices trả về \(proxies.count) proxy qua \(usedSelector), nhưng không đọc được bundle identifier hợp lệ nào."))
         }
 
-        let diagnostics = "LaunchServices: đã nạp · Selector: \(usedSelector) · Proxy: \(proxies.count) · Bundle ID: \(parsedBundleIDs) · Tên app đọc được: \(parsedNames) · Container URL: \(parsedContainers)"
+        let diagnostics = "API: \(usedSelector) · Enumerate type 0: \(type0Count) · type 1: \(type1Count) · Proxy: \(proxies.count) · Bundle ID: \(parsedBundleIDs) · Tên app: \(parsedNames) · Container URL: \(parsedContainers)"
         let sorted = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         return .success(AppInventorySnapshot(apps: sorted, diagnostics: diagnostics))
     }
