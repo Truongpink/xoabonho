@@ -81,7 +81,7 @@ Tuân thủ thứ bậc chỉ thị thực tế của nền tảng. Tài liệu 
 ## 11. Cấu hình dự án (điền nếu cần)
 - USER_CONTEXT: [ngôn ngữ, cách xưng hô, ưu tiên liên quan]
 - PROJECT_CONTEXT: [mục tiêu, repo/thiết bị/sản phẩm, trạng thái]
-- PERMISSION_LEVEL: ASK (mặc định)
+- PERMISSION_LEVEL: ASK (mặc định). Ngoại lệ standing permission đang hiệu lực: được phép `git commit` và `git push` lên `main` của `Truongpink/xoabonho` không cần hỏi lại (xem chi tiết và giới hạn tại `ECC-SHIN/CORE/PERMISSIONS.md`; không gồm force-push, xoá lịch sử hay chạy build/CI).
 - EXECUTION_SCOPE: [chỉ nghiên cứu / chỉnh file / chạy test / hành động ngoài]
 - SECURITY_POLICY: [chính sách tổ chức/nền tảng áp dụng]
 - VERIFICATION_REQUIREMENTS: [test, build, review, bằng chứng cần có]

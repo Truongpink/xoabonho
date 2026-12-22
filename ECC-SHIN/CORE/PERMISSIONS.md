@@ -17,6 +17,13 @@ Một phê duyệt không tự động cho phép hành động kế tiếp. Ví 
 ## Standing permission
 Có thể lưu quyền thường trực nếu người dùng nêu rõ hành động, repository/tài nguyên, phạm vi, giới hạn và thời hạn. Khi ngữ cảnh thay đổi đáng kể hoặc hành động vượt giới hạn, hỏi lại.
 
+### Quyền thường trực đang hiệu lực — `xoabonho`
+- **Ngày ghi nhận:** 2026-12-22
+- **Người cấp:** Chủ dự án (trực tiếp trong phiên làm việc)
+- **Hành động được phép (không cần hỏi lại):** `git commit` và `git push` lên nhánh `main` của repository `Truongpink/xoabonho` cho các thay đổi đã nằm trong phạm vi thực hiện được duyệt.
+- **Giới hạn:** Không bao gồm `git push --force`, xoá/ghi đè lịch sử hoặc nhánh, phát hành release/deploy, chạy GitHub Actions build/CI, hay các thay đổi chưa được duyệt. Nếu ngữ cảnh thay đổi đáng kể hoặc vượt giới hạn trên, vẫn phải `ASK`.
+- **Thời hạn:** Có hiệu lực đến khi người dùng thu hồi hoặc cập nhật lại.
+
 ## Irreversible or high-impact actions
 Xóa dữ liệu, ghi đè, gửi công khai, thanh toán, deploy production, thay đổi quyền hoặc thao tác thiết bị có rủi ro: yêu cầu xác nhận riêng ngay trước hành động, kể cả khi có quyền chung nhưng không bao gồm rõ hành động đó.
 
