@@ -65,10 +65,23 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Build unsigned iOS app and package IPA
+      - name: Install ldid for TrollStore entitlements signing
         shell: bash
         run: |
           set -euo pipefail
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
+          ldid -h 2>&1 | head -n 5 || true
+
+      - name: Build iOS app, sign entitlements with ldid, and package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ENTITLEMENTS="$GITHUB_WORKSPACE/Resources/Xoabonho.entitlements"
+          test -s "$ENTITLEMENTS"
+          /usr/bin/plutil -lint "$ENTITLEMENTS"
 
           xcodebuild \
             -project Xoabonho.xcodeproj \
@@ -84,12 +97,26 @@ jobs:
             build
 
           APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Xoabonho.app"
+          BINARY_PATH="$APP_PATH/Xoabonho"
           test -d "$APP_PATH"
           test -s "$APP_PATH/Info.plist"
+          test -s "$BINARY_PATH"
 
           MINIMUM_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist")
           echo "Built app minimum iOS version: $MINIMUM_OS"
           test "$MINIMUM_OS" = "16.3"
+
+          # Fakesign with ldid so TrollStore preserves private entitlements on install.
+          ldid -S"$ENTITLEMENTS" "$BINARY_PATH"
+
+          EMBEDDED_ENTS="$RUNNER_TEMP/embedded-entitlements.plist"
+          ldid -e "$BINARY_PATH" > "$EMBEDDED_ENTS"
+          test -s "$EMBEDDED_ENTS"
+          /usr/bin/plutil -lint "$EMBEDDED_ENTS"
+          /usr/bin/grep -Fq 'com.apple.private.security.no-sandbox' "$EMBEDDED_ENTS"
+          /usr/bin/grep -Fq 'com.apple.private.security.storage.AppDataContainers' "$EMBEDDED_ENTS"
+          /usr/bin/grep -Fq 'com.apple.private.coreservices.canmaplsdatabase' "$EMBEDDED_ENTS"
+          echo "Verified embedded entitlements in $BINARY_PATH"
 
           mkdir -p "$RUNNER_TEMP/package/Payload"
           /usr/bin/ditto "$APP_PATH" "$RUNNER_TEMP/package/Payload/Xoabonho.app"
@@ -101,6 +128,7 @@ jobs:
           /usr/bin/unzip -t "$RUNNER_TEMP/xoabonho.ipa"
           /usr/bin/unzip -Z1 "$RUNNER_TEMP/xoabonho.ipa" > "$RUNNER_TEMP/ipa-contents.txt"
           /usr/bin/grep -Fqx 'Payload/Xoabonho.app/Info.plist' "$RUNNER_TEMP/ipa-contents.txt"
+          /usr/bin/grep -Fqx 'Payload/Xoabonho.app/Xoabonho' "$RUNNER_TEMP/ipa-contents.txt"
 
       - name: Name versioned IPA
         id: package
