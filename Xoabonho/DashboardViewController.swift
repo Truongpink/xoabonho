@@ -1396,7 +1396,7 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
     private var selectedItemIDs = Set<String>()
     private var isBusy = false
 
-    init(apps: [InstalledApp], onDidModifyCache: @escaping ([InstalledApp]) -> Void) {
+    fileprivate init(apps: [InstalledApp], onDidModifyCache: @escaping ([InstalledApp]) -> Void) {
         self.targetApps = apps
         self.onDidModifyCache = onDidModifyCache
         super.init(nibName: nil, bundle: nil)
