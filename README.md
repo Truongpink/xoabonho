@@ -19,8 +19,10 @@
 - RAM do iOS quản lý. Ứng dụng không ép đóng app khác và không tuyên bố “dọn sạch RAM”.
 - Số liệu không đọc được sẽ được báo rõ, không thay bằng số 0 giả.
 
-## Build IPA
-GitHub Actions workflow: [Build TrollStore IPA](.github/workflows/build-ipa.yml). Có thể chạy thủ công bằng tab **Actions → Build TrollStore IPA → Run workflow**. Mỗi lần chạy tạo file có số thứ tự tự tăng `xoabonhoN.ipa`. Artifact `Xoabonho-TrollStore-IPA` chứa trực tiếp file IPA (GitHub đóng gói Artifact thành ZIP khi tải xuống); khi chạy thủ công thành công, cùng file IPA cũng được đính kèm trực tiếp trong GitHub Release để tải riêng, không cần giải nén Artifact. Kiểm tra IPA trên thiết bị thử nghiệm trước khi dùng chính.
+## Build IPA (tạm thời qua Codemagic)
+GitHub Actions build IPA đang được tạm ngưng; workflow gốc được giữ nguyên tại [build-ipa.yml.disabled](.github/workflows/build-ipa.yml.disabled) để khôi phục sau khi quota miễn phí reset.
+
+Hiện dùng cấu hình [codemagic.yaml](codemagic.yaml). Thêm repository này vào Codemagic, mở **Start new build**, chọn nhánh `main` và workflow **Xoabonho TrollStore IPA**. Workflow chỉ chạy thủ công, không tự build khi push. Kết quả `xoabonhoN.ipa` được cung cấp trong mục Artifacts của build Codemagic. Cấu hình giữ nguyên quy trình Xcode build unsigned, ký entitlements bằng `ldid`, kiểm tra nội dung IPA và iOS tối thiểu 16.3. Chưa tự động phát hành GitHub Release; tải IPA từ Codemagic Artifacts. Kiểm tra IPA trên thiết bị thử nghiệm trước khi dùng chính.
 
 ## Tài liệu
 - [ECC-SHIN/USER-GUIDE.md](ECC-SHIN/USER-GUIDE.md)
