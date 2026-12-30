@@ -97,6 +97,82 @@ final class StorageViewController: UIViewController {
     }
 }
 
+// MARK: - Runtime Capabilities & Entitlements Probe
+
+private struct RuntimeCapabilities {
+    let uid: uid_t
+    let euid: uid_t
+    let noSandbox: Bool?
+    let appDataContainers: Bool?
+    let canMapLSDatabase: Bool?
+    let platformApplication: Bool?
+    let dataRootAccess: String
+
+    var summaryLine: String {
+        func flag(_ value: Bool?) -> String {
+            switch value {
+            case .some(true): return "OK"
+            case .some(false): return "NO"
+            case .none: return "?"
+            }
+        }
+        return "uid=\(uid)/\(euid) · no-sandbox:\(flag(noSandbox)) · AppData:\(flag(appDataContainers)) · LS:\(flag(canMapLSDatabase)) · platform:\(flag(platformApplication)) · DataRoot:\(dataRootAccess)"
+    }
+
+    static func probe() -> RuntimeCapabilities {
+        let uid = getuid()
+        let euid = geteuid()
+
+        typealias SecTaskCreateFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+        typealias SecTaskCopyValFn = @convention(c) (UnsafeMutableRawPointer, CFString, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> UnsafeMutableRawPointer?
+
+        var noSandbox: Bool?
+        var appDataContainers: Bool?
+        var canMapLSDatabase: Bool?
+        var platformApplication: Bool?
+
+        if let handle = dlopen(nil, RTLD_NOW),
+           let createSym = dlsym(handle, "SecTaskCreateFromSelf"),
+           let copySym = dlsym(handle, "SecTaskCopyValueForEntitlement") {
+            let createFn = unsafeBitCast(createSym, to: SecTaskCreateFn.self)
+            let copyFn = unsafeBitCast(copySym, to: SecTaskCopyValFn.self)
+            if let taskPtr = createFn(kCFAllocatorDefault) {
+                defer { Unmanaged<AnyObject>.fromOpaque(taskPtr).release() }
+                func readBool(_ key: String) -> Bool? {
+                    guard let valPtr = copyFn(taskPtr, key as CFString, nil) else { return false }
+                    let obj = Unmanaged<AnyObject>.fromOpaque(valPtr).takeRetainedValue()
+                    if let num = obj as? NSNumber { return num.boolValue }
+                    return nil
+                }
+                noSandbox = readBool("com.apple.private.security.no-sandbox")
+                appDataContainers = readBool("com.apple.private.security.storage.AppDataContainers")
+                canMapLSDatabase = readBool("com.apple.private.coreservices.canmaplsdatabase")
+                platformApplication = readBool("platform-application")
+            }
+        }
+
+        let dataRootPath = "/var/mobile/Containers/Data/Application"
+        let dataRootAccess: String
+        if let dir = opendir(dataRootPath) {
+            closedir(dir)
+            dataRootAccess = "đọc được"
+        } else {
+            let err = errno
+            dataRootAccess = "lỗi \(err) (\(String(cString: strerror(err))))"
+        }
+
+        return RuntimeCapabilities(
+            uid: uid,
+            euid: euid,
+            noSandbox: noSandbox,
+            appDataContainers: appDataContainers,
+            canMapLSDatabase: canMapLSDatabase,
+            platformApplication: platformApplication,
+            dataRootAccess: dataRootAccess
+        )
+    }
+}
+
 // MARK: - App inventory
 
 private enum AppCategory: String {
@@ -112,7 +188,12 @@ private struct InstalledApp {
     let category: AppCategory
     let isHidden: Bool
     let containerURL: URL?
+    let groupContainerURLs: [URL]
     let containerSource: String
+
+    var hasAnyContainer: Bool {
+        containerURL != nil || !groupContainerURLs.isEmpty
+    }
 }
 
 private enum InventoryError: LocalizedError {
@@ -128,29 +209,62 @@ private struct AppInventorySnapshot {
     let diagnostics: String
 }
 
+private func isLikelyDataContainerURL(_ url: URL) -> Bool {
+    guard url.isFileURL else { return false }
+    let path = url.standardizedFileURL.path
+    if path.isEmpty || path == "/" { return false }
+    // Guard against LSApplicationProxy.containerURL returning the .app bundle container instead of data container.
+    if path.contains("/Containers/Bundle/") || path.hasPrefix("/Applications/") || path.hasPrefix("/System/Applications/") {
+        return false
+    }
+    if url.pathExtension.lowercased() == "app" {
+        return false
+    }
+    return true
+}
+
 private enum ContainerLookup {
-    private static let userContainersRoot = "/var/mobile/Containers/Data/Application"
+    private static let containerRoots = [
+        "/var/mobile/Containers/Data/Application",
+        "/var/containers/Data/System"
+    ]
+
+    struct IndexResult {
+        let index: [String: URL]
+        let errors: [String]
+    }
 
     // Read-only fallback used by TrollStore tools when LaunchServices omits dataContainerURL.
-    static func buildIndex() -> [String: URL] {
+    static func buildIndex() -> IndexResult {
         var index: [String: URL] = [:]
+        var errors: [String] = []
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: userContainersRoot) else {
-            return index
-        }
-        let rootURL = URL(fileURLWithPath: userContainersRoot, isDirectory: true)
-        for entry in entries {
-            let containerURL = rootURL.appendingPathComponent(entry, isDirectory: true)
-            let metadataURL = containerURL.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-            guard let data = try? Data(contentsOf: metadataURL),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let identifier = plist["MCMMetadataIdentifier"] as? String,
-                  !identifier.isEmpty else { continue }
-            if index[identifier] == nil {
-                index[identifier] = containerURL
+
+        for rootPath in containerRoots {
+            guard let dir = opendir(rootPath) else {
+                let err = errno
+                if err != ENOENT {
+                    errors.append("\(rootPath): errno \(err)")
+                }
+                continue
+            }
+            defer { closedir(dir) }
+
+            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+            while let entry = readdir(dir) {
+                guard let name = SafePathGuard.entryName(from: entry) else { continue }
+                let containerURL = rootURL.appendingPathComponent(name, isDirectory: true)
+                let metadataURL = containerURL.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                guard let data = try? Data(contentsOf: metadataURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                      let identifier = plist["MCMMetadataIdentifier"] as? String,
+                      !identifier.isEmpty else { continue }
+                if index[identifier] == nil && fm.fileExists(atPath: containerURL.path) {
+                    index[identifier] = containerURL
+                }
             }
         }
-        return index
+        return IndexResult(index: index, errors: errors)
     }
 }
 
@@ -164,20 +278,22 @@ private enum AppInventory {
     }()
 
     static func load() -> Result<AppInventorySnapshot, InventoryError> {
+        let caps = RuntimeCapabilities.probe()
+
         guard launchServicesFramework != nil else {
             let reason = dlerror().map { String(cString: $0) } ?? "không rõ nguyên nhân"
-            return .failure(.unavailable("Không nạp được MobileCoreServices: \(reason)"))
+            return .failure(.unavailable("Không nạp được MobileCoreServices: \(reason)\n\(caps.summaryLine)"))
         }
 
         guard let workspaceClass = NSClassFromString("LSApplicationWorkspace"),
               let defaultMethod = class_getClassMethod(workspaceClass, NSSelectorFromString("defaultWorkspace")) else {
-            return .failure(.unavailable("Không tìm thấy LSApplicationWorkspace.defaultWorkspace sau khi nạp framework."))
+            return .failure(.unavailable("Không tìm thấy LSApplicationWorkspace.defaultWorkspace sau khi nạp framework.\n\(caps.summaryLine)"))
         }
 
         typealias DefaultIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
         let defaultIMP = unsafeBitCast(method_getImplementation(defaultMethod), to: DefaultIMP.self)
         guard let workspace = defaultIMP(workspaceClass, NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject else {
-            return .failure(.unavailable("Không tạo được LaunchServices workspace."))
+            return .failure(.unavailable("Không tạo được LaunchServices workspace.\n\(caps.summaryLine)"))
         }
 
         // AltList (opa334) signature:
@@ -230,7 +346,7 @@ private enum AppInventory {
             let status = enumerationAvailable
                 ? "enumerateApplicationsOfType:block: trả về 0"
                 : "không có enumerateApplicationsOfType:block:"
-            return .failure(.unavailable("LaunchServices hoạt động nhưng không liệt kê được ứng dụng (\(status); type 0: \(type0Count); type 1: \(type1Count)). Hãy kiểm tra entitlements đã ký qua ldid và bản cài TrollStore."))
+            return .failure(.unavailable("LaunchServices hoạt động nhưng không liệt kê được ứng dụng (\(status); type 0: \(type0Count); type 1: \(type1Count)).\n\(caps.summaryLine)"))
         }
 
         var rawApps: [String: InstalledApp] = [:]
@@ -262,6 +378,23 @@ private enum AppInventory {
             return (raw as? URL) ?? (raw as? NSURL).map { $0 as URL }
         }
 
+        func groupURLs(from object: NSObject) -> [URL] {
+            guard let rawDict = objectValue(object, selector: "groupContainerURLs") as? NSDictionary else {
+                return []
+            }
+            var seen = Set<String>()
+            var urls: [URL] = []
+            for value in rawDict.allValues {
+                let candidate = (value as? URL) ?? (value as? NSURL).map { $0 as URL }
+                guard let url = candidate, isLikelyDataContainerURL(url) else { continue }
+                let canonical = SafePathGuard.canonicalURL(url)
+                if seen.insert(canonical.path).inserted {
+                    urls.append(canonical)
+                }
+            }
+            return urls
+        }
+
         func containsHiddenTag(_ value: AnyObject?) -> Bool {
             guard let tags = value as? [Any] else { return false }
             return tags.contains { ($0 as? String)?.range(of: "hidden", options: .caseInsensitive) != nil }
@@ -284,6 +417,8 @@ private enum AppInventory {
                 ?? stringValue(object, selector: "applicationIdentifier") else { continue }
 
             let bundleURL = urlValue(object, selector: "bundleURL")
+            let recordObj = objectValue(object, selector: "correspondingApplicationRecord") as? NSObject
+
             let name = (objectValue(object, selector: "localizedNameForContext:", nilArgument: true) as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? stringValue(object, selector: "localizedName")
                 ?? stringValue(object, selector: "itemName")
@@ -304,16 +439,34 @@ private enum AppInventory {
                 return containsHiddenTag(bundle.object(forInfoDictionaryKey: "SBAppTags") as AnyObject?)
             }()
             let recordHidden: Bool = {
-                guard let record = objectValue(object, selector: "correspondingApplicationRecord") as? NSObject else { return false }
-                return containsHiddenTag(objectValue(record, selector: "appTags")) || boolValue(record, selector: "isLaunchProhibited")
+                guard let recordObj else { return false }
+                return containsHiddenTag(objectValue(recordObj, selector: "appTags")) || boolValue(recordObj, selector: "isLaunchProhibited")
             }()
             let launchProhibited = boolValue(object, selector: "isLaunchProhibited")
             let isWebApp = bundleID.range(of: "com.apple.webapp", options: .caseInsensitive) != nil
             let isHidden = appTagsHidden || bundleTagsHidden || recordHidden || launchProhibited || isWebApp
 
-            let containerURL = urlValue(object, selector: "dataContainerURL")
-                ?? urlValue(object, selector: "containerURL")
+            // Strictly pick a data container (never mistake a .app bundle container for dataContainerURL).
+            var containerURL: URL?
+            var containerSource = "Không có"
+            if let direct = urlValue(object, selector: "dataContainerURL"), isLikelyDataContainerURL(direct) {
+                containerURL = direct
+                containerSource = "LaunchServices"
+            } else if let recordObj,
+                      let recordData = urlValue(recordObj, selector: "dataContainerURL"),
+                      isLikelyDataContainerURL(recordData) {
+                containerURL = recordData
+                containerSource = "LSRecord"
+            } else if let fallback = urlValue(object, selector: "containerURL"), isLikelyDataContainerURL(fallback) {
+                containerURL = fallback
+                containerSource = "LSContainer"
+            }
             if containerURL == nil { missingContainers = true }
+
+            var groups = groupURLs(from: object)
+            if groups.isEmpty, let recordObj {
+                groups = groupURLs(from: recordObj)
+            }
 
             let version = stringValue(object, selector: "shortVersionString") ?? "Không rõ"
             let candidate = InstalledApp(
@@ -323,26 +476,44 @@ private enum AppInventory {
                 category: category,
                 isHidden: isHidden,
                 containerURL: containerURL,
-                containerSource: containerURL != nil ? "LaunchServices" : "Không có"
+                groupContainerURLs: groups,
+                containerSource: containerSource
             )
 
             if let existing = rawApps[bundleID] {
-                if existing.containerURL == nil && candidate.containerURL != nil {
-                    rawApps[bundleID] = candidate
+                let mergedContainer = existing.containerURL ?? candidate.containerURL
+                let mergedSource = existing.containerURL != nil ? existing.containerSource : candidate.containerSource
+                var mergedGroups = existing.groupContainerURLs
+                let existingGroupPaths = Set(mergedGroups.map(\.path))
+                for group in candidate.groupContainerURLs where !existingGroupPaths.contains(group.path) {
+                    mergedGroups.append(group)
                 }
+                rawApps[bundleID] = InstalledApp(
+                    name: existing.name,
+                    bundleID: bundleID,
+                    version: existing.version,
+                    category: existing.category,
+                    isHidden: existing.isHidden && candidate.isHidden,
+                    containerURL: mergedContainer,
+                    groupContainerURLs: mergedGroups,
+                    containerSource: mergedSource
+                )
             } else {
                 rawApps[bundleID] = candidate
             }
         }
 
         guard !rawApps.isEmpty else {
-            return .failure(.unavailable("LaunchServices trả về \(proxies.count) proxy qua \(usedSelector), nhưng không đọc được bundle identifier hợp lệ nào."))
+            return .failure(.unavailable("LaunchServices trả về \(proxies.count) proxy qua \(usedSelector), nhưng không đọc được bundle identifier hợp lệ nào.\n\(caps.summaryLine)"))
         }
 
         var mcmIndex: [String: URL] = [:]
+        var mcmErrors: [String] = []
         var mcmResolvedCount = 0
         if missingContainers {
-            mcmIndex = ContainerLookup.buildIndex()
+            let lookup = ContainerLookup.buildIndex()
+            mcmIndex = lookup.index
+            mcmErrors = lookup.errors
         }
 
         let resolvedApps: [InstalledApp] = rawApps.values.map { app in
@@ -356,13 +527,25 @@ private enum AppInventory {
                 category: app.category,
                 isHidden: app.isHidden,
                 containerURL: fallback,
+                groupContainerURLs: app.groupContainerURLs,
                 containerSource: "MCM metadata"
             )
         }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-        let withContainer = resolvedApps.filter { $0.containerURL != nil }.count
+        let withContainer = resolvedApps.filter { $0.hasAnyContainer }.count
+        let totalGroups = resolvedApps.reduce(0) { $0 + $1.groupContainerURLs.count }
         let visibleCount = resolvedApps.filter { !$0.isHidden }.count
-        let diagnostics = "API: \(usedSelector) · Tổng: \(resolvedApps.count) (hiện: \(visibleCount)) · Container: \(withContainer)/\(resolvedApps.count) · MCM fallback: \(mcmResolvedCount)"
+        var diagParts = [
+            "API: \(usedSelector)",
+            "App: \(resolvedApps.count) (hiện: \(visibleCount))",
+            "Container: \(withContainer)/\(resolvedApps.count)",
+            "AppGroup: \(totalGroups)",
+            "MCM: \(mcmResolvedCount)"
+        ]
+        if !mcmErrors.isEmpty {
+            diagParts.append("MCM lỗi: \(mcmErrors.joined(separator: "; "))")
+        }
+        let diagnostics = "\(diagParts.joined(separator: " · "))\n\(caps.summaryLine)"
         return .success(AppInventorySnapshot(apps: resolvedApps, diagnostics: diagnostics))
     }
 }
@@ -372,13 +555,29 @@ private enum AppInventory {
 private enum CacheRootKind: String {
     case caches = "Library/Caches"
     case tmp = "tmp"
+    case snapshots = "Library/SplashBoard/Snapshots"
+    case groupCaches = "AppGroup/Library/Caches"
+    case groupTmp = "AppGroup/tmp"
 
     var components: [String] {
         switch self {
-        case .caches: return ["Library", "Caches"]
-        case .tmp: return ["tmp"]
+        case .caches, .groupCaches: return ["Library", "Caches"]
+        case .tmp, .groupTmp: return ["tmp"]
+        case .snapshots: return ["Library", "SplashBoard", "Snapshots"]
         }
     }
+
+    var isGroup: Bool {
+        switch self {
+        case .groupCaches, .groupTmp: return true
+        case .caches, .tmp, .snapshots: return false
+        }
+    }
+}
+
+private struct CacheRootSpec {
+    let containerURL: URL
+    let kind: CacheRootKind
 }
 
 private struct CacheSummary {
@@ -386,6 +585,7 @@ private struct CacheSummary {
     let files: Int
     let inaccessible: Int
     let skippedSymlinks: Int
+    let sampleError: String?
 }
 
 private enum CacheScanStatus {
@@ -400,11 +600,16 @@ private enum CacheScanStatus {
         return -1
     }
 
+    var readableBytes: Int64 {
+        if case .readable(let summary) = self { return summary.bytes }
+        return 0
+    }
+
     var shortDescription: String {
         switch self {
         case .pending: return "Đang quét cache…"
-        case .noContainer: return "Không có data container"
-        case .denied: return "Không có quyền đọc container"
+        case .noContainer: return "Không có data/group container"
+        case .denied(let reason): return "Không có quyền: \(reason)"
         case .readable(let summary):
             var text = "Cache: \(formatBytes(summary.bytes)) (\(summary.files) tệp)"
             if summary.inaccessible > 0 {
@@ -442,10 +647,12 @@ private struct DeepScanOutcome {
     let noContainerApps: [String]
     let totalInaccessible: Int
     let totalSkippedSymlinks: Int
+    let sampleError: String?
 }
 
 private struct CacheDeleteReport {
     let deletedFiles: Int
+    let deletedDirectories: Int
     let skippedSymlinks: Int
     let blockedOutOfScope: Int
     let failedItems: Int
@@ -461,6 +668,13 @@ private enum SafePathGuard {
         url.standardizedFileURL.resolvingSymlinksInPath()
     }
 
+    static func normalizedPath(_ path: String) -> String {
+        if path.count > 1 && path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+
     static func isStrictlyInside(_ candidate: URL, root: URL) -> Bool {
         let rootParts = canonicalURL(root).pathComponents
         let candidateParts = canonicalURL(candidate).pathComponents
@@ -471,10 +685,36 @@ private enum SafePathGuard {
         return true
     }
 
+    static func isStrictlyInsidePath(_ candidatePath: String, rootPath: String) -> Bool {
+        let root = normalizedPath(rootPath)
+        let candidate = normalizedPath(candidatePath)
+        guard candidate.count > root.count else { return false }
+        if root == "/" {
+            return candidate.hasPrefix("/")
+        }
+        return candidate.hasPrefix(root + "/")
+    }
+
     static func isValidAllowedRoot(_ root: URL, forContainer container: URL, kind: CacheRootKind) -> Bool {
         let canonicalContainer = canonicalURL(container)
         let expectedRoot = canonicalURL(kind.components.reduce(canonicalContainer) { $0.appendingPathComponent($1, isDirectory: true) })
         return canonicalURL(root).path == expectedRoot.path
+    }
+
+    static func entryName(from direntPtr: UnsafeMutablePointer<dirent>) -> String? {
+        let nameLen = Int(direntPtr.pointee.d_namlen)
+        guard nameLen > 0 else { return nil }
+        return withUnsafePointer(to: &direntPtr.pointee.d_name) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
+                if nameLen == 1 && cStr[0] == 46 { return nil }
+                if nameLen == 2 && cStr[0] == 46 && cStr[1] == 46 { return nil }
+                return FileManager.default.string(withFileSystemRepresentation: cStr, length: nameLen)
+            }
+        }
+    }
+
+    static func posixDescription(_ code: Int32) -> String {
+        "POSIX \(code) (\(String(cString: strerror(code))))"
     }
 
     enum StatResult {
@@ -483,7 +723,7 @@ private enum SafePathGuard {
         case error(Int32)
         case symlink
         case directory
-        case regularFile
+        case regularFile(bytes: Int64)
         case other
     }
 
@@ -498,7 +738,11 @@ private enum SafePathGuard {
         let kind = st.st_mode & S_IFMT
         if kind == S_IFLNK { return .symlink }
         if kind == S_IFDIR { return .directory }
-        if kind == S_IFREG { return .regularFile }
+        if kind == S_IFREG {
+            let allocated = st.st_blocks > 0 ? Int64(st.st_blocks) * 512 : 0
+            let logical = Int64(max(0, st.st_size))
+            return .regularFile(bytes: allocated > 0 ? allocated : logical)
+        }
         return .other
     }
 
@@ -512,211 +756,231 @@ private enum SafePathGuard {
         }
         return false
     }
-
-    static func sizeOfFile(at url: URL) -> Int64 {
-        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
-        guard let values = try? url.resourceValues(forKeys: keys) else { return 0 }
-        if let totalAllocated = values.totalFileAllocatedSize, totalAllocated >= 0 {
-            return Int64(totalAllocated)
-        }
-        if let allocated = values.fileAllocatedSize, allocated >= 0 {
-            return Int64(allocated)
-        }
-        if let fileSize = values.fileSize, fileSize >= 0 {
-            return Int64(fileSize)
-        }
-        return 0
-    }
 }
 
 private enum CacheScanner {
-    private static let resourceKeys: [URLResourceKey] = [
-        .isRegularFileKey,
-        .isDirectoryKey,
-        .isSymbolicLinkKey,
-        .totalFileAllocatedSizeKey,
-        .fileAllocatedSizeKey,
-        .fileSizeKey
-    ]
-
-    static func scanOverview(for app: InstalledApp) -> CacheScanStatus {
-        guard let container = app.containerURL else { return .noContainer }
-        let canonicalContainer = SafePathGuard.canonicalURL(container)
-
-        switch SafePathGuard.lstatPath(canonicalContainer.path) {
-        case .denied(let code):
-            return .denied("POSIX \(code)")
-        case .missing:
-            return .noContainer
-        case .error(let code):
-            return .failed("POSIX \(code)")
-        case .symlink, .regularFile, .other:
-            return .failed("Container không phải thư mục hợp lệ")
-        case .directory:
-            break
+    static func rootSpecs(for app: InstalledApp) -> [CacheRootSpec] {
+        var specs: [CacheRootSpec] = []
+        if let container = app.containerURL {
+            specs.append(CacheRootSpec(containerURL: container, kind: .caches))
+            specs.append(CacheRootSpec(containerURL: container, kind: .tmp))
+            specs.append(CacheRootSpec(containerURL: container, kind: .snapshots))
         }
-
-        // Confirm container directory listing works so missing Caches/tmp isn't confused with EPERM.
-        do {
-            _ = try FileManager.default.contentsOfDirectory(atPath: canonicalContainer.path)
-        } catch {
-            if SafePathGuard.isPermissionError(error) {
-                return .denied(error.localizedDescription)
-            }
-            return .failed(error.localizedDescription)
+        for groupURL in app.groupContainerURLs {
+            specs.append(CacheRootSpec(containerURL: groupURL, kind: .groupCaches))
+            specs.append(CacheRootSpec(containerURL: groupURL, kind: .groupTmp))
         }
+        return specs
+    }
+
+    static func scanOverview(for app: InstalledApp, isCancelled: () -> Bool = { false }) -> CacheScanStatus {
+        let specs = rootSpecs(for: app)
+        guard !specs.isEmpty else { return .noContainer }
 
         var totalBytes: Int64 = 0
         var totalFiles = 0
         var totalInaccessible = 0
         var totalSkippedSymlinks = 0
         var sawReadableRoot = false
+        var sawExistingContainer = false
+        var firstError: String?
         var rootPermissionError: String?
 
-        for kind in [CacheRootKind.caches, CacheRootKind.tmp] {
-            let rootURL = kind.components.reduce(canonicalContainer) { $0.appendingPathComponent($1, isDirectory: true) }
+        var checkedContainers = Set<String>()
+
+        for spec in specs {
+            if isCancelled() { return .pending }
+            let canonicalContainer = SafePathGuard.canonicalURL(spec.containerURL)
+            if checkedContainers.insert(canonicalContainer.path).inserted {
+                switch SafePathGuard.lstatPath(canonicalContainer.path) {
+                case .directory:
+                    sawExistingContainer = true
+                case .denied(let code):
+                    rootPermissionError = rootPermissionError ?? SafePathGuard.posixDescription(code)
+                case .error(let code):
+                    firstError = firstError ?? SafePathGuard.posixDescription(code)
+                case .missing, .symlink, .regularFile, .other:
+                    break
+                }
+            }
+
+            let rootURL = spec.kind.components.reduce(canonicalContainer) { $0.appendingPathComponent($1, isDirectory: true) }
             switch SafePathGuard.lstatPath(rootURL.path) {
             case .missing:
-                sawReadableRoot = true
                 continue
             case .denied(let code):
-                rootPermissionError = "Không có quyền truy cập \(kind.rawValue) (POSIX \(code))"
+                totalInaccessible += 1
+                rootPermissionError = rootPermissionError ?? "\(spec.kind.rawValue): \(SafePathGuard.posixDescription(code))"
                 continue
             case .symlink:
                 totalSkippedSymlinks += 1
                 continue
             case .error(let code):
                 totalInaccessible += 1
-                rootPermissionError = "Lỗi đọc \(kind.rawValue) (POSIX \(code))"
+                firstError = firstError ?? "\(spec.kind.rawValue): \(SafePathGuard.posixDescription(code))"
                 continue
             case .regularFile, .other:
                 continue
             case .directory:
-                sawReadableRoot = true
+                sawExistingContainer = true
             }
 
-            let stats = measureEntry(SafePathGuard.canonicalURL(rootURL), allowedRoot: SafePathGuard.canonicalURL(rootURL))
+            let canonicalRoot = SafePathGuard.canonicalURL(rootURL)
+            let stats = measureEntry(canonicalRoot.path, allowedRootPath: canonicalRoot.path, isCancelled: isCancelled)
+            if isCancelled() { return .pending }
+            if stats.inaccessible > 0 && stats.files == 0 && stats.bytes == 0 && stats.sampleError != nil {
+                rootPermissionError = rootPermissionError ?? stats.sampleError
+            } else {
+                sawReadableRoot = true
+            }
             totalBytes += stats.bytes
             totalFiles += stats.files
             totalInaccessible += stats.inaccessible
             totalSkippedSymlinks += stats.skippedSymlinks
+            if firstError == nil { firstError = stats.sampleError }
         }
 
-        if !sawReadableRoot, let rootPermissionError {
-            return .denied(rootPermissionError)
+        if !sawReadableRoot {
+            if let rootPermissionError {
+                return .denied(rootPermissionError)
+            }
+            if !sawExistingContainer {
+                return .noContainer
+            }
+            if let firstError {
+                return .failed(firstError)
+            }
         }
 
         return .readable(CacheSummary(
             bytes: totalBytes,
             files: totalFiles,
             inaccessible: totalInaccessible,
-            skippedSymlinks: totalSkippedSymlinks
+            skippedSymlinks: totalSkippedSymlinks,
+            sampleError: firstError
         ))
     }
 
-    static func deepScan(apps: [InstalledApp]) -> DeepScanOutcome {
+    static func deepScan(apps: [InstalledApp], isCancelled: () -> Bool = { false }) -> DeepScanOutcome {
         var items: [DeepCacheItem] = []
         var deniedApps: [String] = []
         var noContainerApps: [String] = []
         var totalInaccessible = 0
         var totalSkippedSymlinks = 0
-
-        let fm = FileManager.default
+        var sampleError: String?
 
         for app in apps {
-            guard let container = app.containerURL else {
+            if isCancelled() { break }
+            let specs = rootSpecs(for: app)
+            guard !specs.isEmpty else {
                 noContainerApps.append(app.name)
                 continue
             }
-            let canonicalContainer = SafePathGuard.canonicalURL(container)
 
-            do {
-                _ = try fm.contentsOfDirectory(atPath: canonicalContainer.path)
-            } catch {
-                if SafePathGuard.isPermissionError(error) {
-                    deniedApps.append(app.name)
-                } else {
-                    noContainerApps.append(app.name)
-                }
-                continue
-            }
+            var appSawAnyContainer = false
+            var appSawAnyReadableRoot = false
+            var appDenied = false
 
-            var appDeniedAll = true
-            var appSawAnyRoot = false
+            for spec in specs {
+                if isCancelled() { break }
+                let canonicalContainer = SafePathGuard.canonicalURL(spec.containerURL)
+                let rawRoot = spec.kind.components.reduce(canonicalContainer) { $0.appendingPathComponent($1, isDirectory: true) }
 
-            for kind in [CacheRootKind.caches, CacheRootKind.tmp] {
-                let rawRoot = kind.components.reduce(canonicalContainer) { $0.appendingPathComponent($1, isDirectory: true) }
                 switch SafePathGuard.lstatPath(rawRoot.path) {
                 case .missing:
-                    appDeniedAll = false
-                    appSawAnyRoot = true
+                    if case .directory = SafePathGuard.lstatPath(canonicalContainer.path) {
+                        appSawAnyContainer = true
+                        appSawAnyReadableRoot = true
+                    } else if case .denied(let code) = SafePathGuard.lstatPath(canonicalContainer.path) {
+                        appDenied = true
+                        totalInaccessible += 1
+                        sampleError = sampleError ?? "\(app.name): \(SafePathGuard.posixDescription(code))"
+                    }
                     continue
-                case .denied:
+                case .denied(let code):
+                    appDenied = true
                     totalInaccessible += 1
+                    sampleError = sampleError ?? "\(app.name)/\(spec.kind.rawValue): \(SafePathGuard.posixDescription(code))"
                     continue
                 case .symlink:
                     totalSkippedSymlinks += 1
                     continue
-                case .error:
+                case .error(let code):
                     totalInaccessible += 1
+                    sampleError = sampleError ?? "\(app.name)/\(spec.kind.rawValue): \(SafePathGuard.posixDescription(code))"
                     continue
                 case .regularFile, .other:
                     continue
                 case .directory:
-                    appDeniedAll = false
-                    appSawAnyRoot = true
+                    appSawAnyContainer = true
                 }
 
                 let canonicalRoot = SafePathGuard.canonicalURL(rawRoot)
-                guard let children = try? fm.contentsOfDirectory(
-                    at: canonicalRoot,
-                    includingPropertiesForKeys: resourceKeys,
-                    options: []
-                ) else {
+                guard let dir = opendir(canonicalRoot.path) else {
+                    let err = errno
+                    if err == EACCES || err == EPERM {
+                        appDenied = true
+                    }
                     totalInaccessible += 1
+                    sampleError = sampleError ?? "\(app.name)/\(spec.kind.rawValue): \(SafePathGuard.posixDescription(err))"
                     continue
                 }
+                appSawAnyReadableRoot = true
 
-                for child in children {
-                    let stat = SafePathGuard.lstatPath(child.path)
-                    if case .symlink = stat {
+                var childNames: [String] = []
+                while let entry = readdir(dir) {
+                    if let name = SafePathGuard.entryName(from: entry) {
+                        childNames.append(name)
+                    }
+                }
+                closedir(dir)
+
+                for childName in childNames {
+                    if isCancelled() { break }
+                    let childPath = SafePathGuard.normalizedPath(canonicalRoot.path) + "/" + childName
+                    guard SafePathGuard.isStrictlyInsidePath(childPath, rootPath: canonicalRoot.path) else {
                         totalSkippedSymlinks += 1
                         continue
                     }
-                    let canonicalChild = SafePathGuard.canonicalURL(child)
-                    guard SafePathGuard.isStrictlyInside(canonicalChild, root: canonicalRoot) else {
-                        totalSkippedSymlinks += 1
-                        continue
-                    }
 
+                    let stat = SafePathGuard.lstatPath(childPath)
                     let isDir: Bool
+                    let stats: CacheSummary
                     switch stat {
-                    case .directory: isDir = true
-                    case .regularFile: isDir = false
-                    case .missing, .other: continue
-                    case .denied, .error:
-                        totalInaccessible += 1
-                        continue
                     case .symlink:
                         totalSkippedSymlinks += 1
                         continue
+                    case .missing, .other:
+                        continue
+                    case .denied(let code), .error(let code):
+                        totalInaccessible += 1
+                        sampleError = sampleError ?? "\(childName): \(SafePathGuard.posixDescription(code))"
+                        continue
+                    case .regularFile(let bytes):
+                        isDir = false
+                        stats = CacheSummary(bytes: bytes, files: 1, inaccessible: 0, skippedSymlinks: 0, sampleError: nil)
+                    case .directory:
+                        isDir = true
+                        stats = measureEntry(childPath, allowedRootPath: canonicalRoot.path, isCancelled: isCancelled)
                     }
 
-                    let stats = measureEntry(canonicalChild, allowedRoot: canonicalRoot)
                     totalInaccessible += stats.inaccessible
                     totalSkippedSymlinks += stats.skippedSymlinks
+                    if sampleError == nil { sampleError = stats.sampleError }
 
-                    let relPath = "\(kind.rawValue)/\(child.lastPathComponent)"
+                    let relPath = "\(spec.kind.rawValue)/\(childName)"
+                    let containerTag = spec.kind.isGroup ? canonicalContainer.lastPathComponent : "data"
+                    let childURL = URL(fileURLWithPath: childPath, isDirectory: isDir)
                     items.append(DeepCacheItem(
-                        id: "\(app.bundleID)|\(relPath)",
+                        id: "\(app.bundleID)|\(containerTag)|\(relPath)",
                         appName: app.name,
                         bundleID: app.bundleID,
-                        rootKind: kind,
+                        rootKind: spec.kind,
                         canonicalContainerURL: canonicalContainer,
                         canonicalRootURL: canonicalRoot,
-                        targetURL: canonicalChild,
-                        displayName: child.lastPathComponent,
-                        relativePath: relPath,
+                        targetURL: childURL,
+                        displayName: childName,
+                        relativePath: spec.kind.isGroup ? "[\(String(containerTag.prefix(8)))] \(relPath)" : relPath,
                         bytes: stats.bytes,
                         files: stats.files,
                         inaccessible: stats.inaccessible,
@@ -726,8 +990,12 @@ private enum CacheScanner {
                 }
             }
 
-            if appDeniedAll && !appSawAnyRoot {
-                deniedApps.append(app.name)
+            if !appSawAnyReadableRoot {
+                if appDenied {
+                    deniedApps.append(app.name)
+                } else if !appSawAnyContainer {
+                    noContainerApps.append(app.name)
+                }
             }
         }
 
@@ -744,22 +1012,28 @@ private enum CacheScanner {
             deniedApps: deniedApps,
             noContainerApps: noContainerApps,
             totalInaccessible: totalInaccessible,
-            totalSkippedSymlinks: totalSkippedSymlinks
+            totalSkippedSymlinks: totalSkippedSymlinks,
+            sampleError: sampleError
         )
     }
 
-    private static func measureEntry(_ entry: URL, allowedRoot: URL) -> CacheSummary {
-        switch SafePathGuard.lstatPath(entry.path) {
+    static func measureDirectorySummary(at rootURL: URL, isCancelled: () -> Bool = { false }) -> CacheSummary {
+        let canonicalPath = SafePathGuard.canonicalURL(rootURL).path
+        return measureEntry(canonicalPath, allowedRootPath: canonicalPath, isCancelled: isCancelled)
+    }
+
+    private static func measureEntry(_ entryPath: String, allowedRootPath: String, isCancelled: () -> Bool) -> CacheSummary {
+        switch SafePathGuard.lstatPath(entryPath) {
         case .symlink:
-            return CacheSummary(bytes: 0, files: 0, inaccessible: 0, skippedSymlinks: 1)
+            return CacheSummary(bytes: 0, files: 0, inaccessible: 0, skippedSymlinks: 1, sampleError: nil)
         case .missing:
-            return CacheSummary(bytes: 0, files: 0, inaccessible: 0, skippedSymlinks: 0)
-        case .denied, .error:
-            return CacheSummary(bytes: 0, files: 0, inaccessible: 1, skippedSymlinks: 0)
-        case .regularFile:
-            return CacheSummary(bytes: SafePathGuard.sizeOfFile(at: entry), files: 1, inaccessible: 0, skippedSymlinks: 0)
+            return CacheSummary(bytes: 0, files: 0, inaccessible: 0, skippedSymlinks: 0, sampleError: nil)
+        case .denied(let code), .error(let code):
+            return CacheSummary(bytes: 0, files: 0, inaccessible: 1, skippedSymlinks: 0, sampleError: SafePathGuard.posixDescription(code))
+        case .regularFile(let bytes):
+            return CacheSummary(bytes: bytes, files: 1, inaccessible: 0, skippedSymlinks: 0, sampleError: nil)
         case .other:
-            return CacheSummary(bytes: 0, files: 0, inaccessible: 0, skippedSymlinks: 0)
+            return CacheSummary(bytes: 0, files: 0, inaccessible: 0, skippedSymlinks: 0, sampleError: nil)
         case .directory:
             break
         }
@@ -768,44 +1042,58 @@ private enum CacheScanner {
         var files = 0
         var inaccessible = 0
         var skippedSymlinks = 0
+        var sampleError: String?
 
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(
-            at: entry,
-            includingPropertiesForKeys: resourceKeys,
-            options: [],
-            errorHandler: { _, _ in
-                inaccessible += 1
-                return true
-            }
-        ) else {
-            return CacheSummary(bytes: 0, files: 0, inaccessible: 1, skippedSymlinks: 0)
-        }
+        let normalizedAllowed = SafePathGuard.normalizedPath(allowedRootPath)
+        var stack: [String] = [SafePathGuard.normalizedPath(entryPath)]
 
-        for case let fileURL as URL in enumerator {
-            let stat = SafePathGuard.lstatPath(fileURL.path)
-            if case .symlink = stat {
+        while let currentDir = stack.popLast() {
+            if isCancelled() { break }
+            if currentDir != normalizedAllowed && !SafePathGuard.isStrictlyInsidePath(currentDir, rootPath: normalizedAllowed) {
                 skippedSymlinks += 1
-                enumerator.skipDescendants()
                 continue
             }
-            let canonicalFile = SafePathGuard.canonicalURL(fileURL)
-            guard SafePathGuard.isStrictlyInside(canonicalFile, root: allowedRoot) else {
-                skippedSymlinks += 1
-                enumerator.skipDescendants()
+
+            guard let dir = opendir(currentDir) else {
+                let err = errno
+                inaccessible += 1
+                if sampleError == nil {
+                    sampleError = SafePathGuard.posixDescription(err)
+                }
                 continue
             }
-            if case .regularFile = stat {
-                bytes += SafePathGuard.sizeOfFile(at: canonicalFile)
-                files += 1
-            } else if case .denied = stat {
-                inaccessible += 1
-            } else if case .error = stat {
-                inaccessible += 1
+
+            while let entry = readdir(dir) {
+                if isCancelled() { break }
+                guard let name = SafePathGuard.entryName(from: entry) else { continue }
+                let childPath = currentDir + "/" + name
+                switch SafePathGuard.lstatPath(childPath) {
+                case .symlink:
+                    skippedSymlinks += 1
+                case .regularFile(let fileBytes):
+                    bytes += fileBytes
+                    files += 1
+                case .directory:
+                    stack.append(childPath)
+                case .denied(let code), .error(let code):
+                    inaccessible += 1
+                    if sampleError == nil {
+                        sampleError = SafePathGuard.posixDescription(code)
+                    }
+                case .missing, .other:
+                    break
+                }
             }
+            closedir(dir)
         }
 
-        return CacheSummary(bytes: bytes, files: files, inaccessible: inaccessible, skippedSymlinks: skippedSymlinks)
+        return CacheSummary(
+            bytes: bytes,
+            files: files,
+            inaccessible: inaccessible,
+            skippedSymlinks: skippedSymlinks,
+            sampleError: sampleError
+        )
     }
 }
 
@@ -813,89 +1101,177 @@ private enum CacheCleaner {
     static func deleteSafely(items: [DeepCacheItem], appsForRescan: [InstalledApp]) -> (CacheDeleteReport, DeepScanOutcome) {
         let bytesBefore = items.reduce(Int64(0)) { $0 + $1.bytes }
         var deletedFiles = 0
+        var deletedDirectories = 0
         var skippedSymlinks = 0
         var blockedOutOfScope = 0
         var failedItems = 0
         var sampleError: String?
 
-        let fm = FileManager.default
-
-        func recordError(_ error: Error) {
-            failedItems += 1
-            if sampleError == nil {
-                sampleError = error.localizedDescription
-            }
+        let selfBundleID = Bundle.main.bundleIdentifier
+        if let selfBundleID, items.contains(where: { $0.bundleID == selfBundleID }) {
+            URLCache.shared.removeAllCachedResponses()
         }
 
-        func deleteRecursive(entry: URL, allowedRoot: URL) -> Bool {
-            let stat = SafePathGuard.lstatPath(entry.path)
-            switch stat {
-            case .missing:
+        func recordFailure(_ message: String) {
+            failedItems += 1
+            if sampleError == nil { sampleError = message }
+        }
+
+        func tryUnlink(_ path: String, parentDir: String) -> Bool {
+            if unlink(path) == 0 {
+                deletedFiles += 1
                 return true
-            case .symlink:
-                skippedSymlinks += 1
-                return false
-            case .denied, .error:
-                failedItems += 1
-                if sampleError == nil { sampleError = "Không đủ quyền hoặc lỗi truy cập: \(entry.lastPathComponent)" }
-                return false
-            case .other:
-                skippedSymlinks += 1
-                return false
-            case .regularFile:
-                let canonicalEntry = SafePathGuard.canonicalURL(entry)
-                guard SafePathGuard.isStrictlyInside(canonicalEntry, root: allowedRoot) else {
-                    blockedOutOfScope += 1
-                    return false
-                }
-                do {
-                    try fm.removeItem(atPath: canonicalEntry.path)
+            }
+            let err = errno
+            if err == ENOENT { return true }
+            if err == EACCES || err == EPERM {
+                _ = chmod(parentDir, 0o755)
+                _ = chmod(path, 0o644)
+                if unlink(path) == 0 {
                     deletedFiles += 1
                     return true
-                } catch {
-                    recordError(error)
-                    return false
                 }
-            case .directory:
-                let canonicalDir = SafePathGuard.canonicalURL(entry)
-                guard SafePathGuard.isStrictlyInside(canonicalDir, root: allowedRoot) else {
-                    blockedOutOfScope += 1
-                    return false
-                }
-                let children: [URL]
-                do {
-                    children = try fm.contentsOfDirectory(at: canonicalDir, includingPropertiesForKeys: nil, options: [])
-                } catch {
-                    recordError(error)
-                    return false
-                }
-                var allRemoved = true
-                for child in children {
-                    if !deleteRecursive(entry: child, allowedRoot: allowedRoot) {
-                        allRemoved = false
-                    }
-                }
-                if allRemoved {
-                    do {
-                        try fm.removeItem(atPath: canonicalDir.path)
-                        return true
-                    } catch {
-                        recordError(error)
-                        return false
-                    }
-                }
+                let retryErr = errno
+                recordFailure("\(URL(fileURLWithPath: path).lastPathComponent): \(SafePathGuard.posixDescription(retryErr))")
                 return false
+            }
+            recordFailure("\(URL(fileURLWithPath: path).lastPathComponent): \(SafePathGuard.posixDescription(err))")
+            return false
+        }
+
+        func tryRmdir(_ path: String, parentDir: String) -> Bool {
+            if rmdir(path) == 0 {
+                deletedDirectories += 1
+                return true
+            }
+            let err = errno
+            if err == ENOENT { return true }
+            if err == EACCES || err == EPERM {
+                _ = chmod(parentDir, 0o755)
+                _ = chmod(path, 0o755)
+                if rmdir(path) == 0 {
+                    deletedDirectories += 1
+                    return true
+                }
+                let retryErr = errno
+                recordFailure("\(URL(fileURLWithPath: path).lastPathComponent): \(SafePathGuard.posixDescription(retryErr))")
+                return false
+            }
+            recordFailure("\(URL(fileURLWithPath: path).lastPathComponent): \(SafePathGuard.posixDescription(err))")
+            return false
+        }
+
+        func deleteSubtree(targetPath: String, allowedRootPath: String) {
+            let normalizedAllowed = SafePathGuard.normalizedPath(allowedRootPath)
+            let normalizedTarget = SafePathGuard.normalizedPath(targetPath)
+            guard SafePathGuard.isStrictlyInsidePath(normalizedTarget, rootPath: normalizedAllowed) else {
+                blockedOutOfScope += 1
+                return
+            }
+
+            switch SafePathGuard.lstatPath(normalizedTarget) {
+            case .missing:
+                return
+            case .symlink, .other:
+                skippedSymlinks += 1
+                return
+            case .denied(let code), .error(let code):
+                recordFailure("\(URL(fileURLWithPath: normalizedTarget).lastPathComponent): \(SafePathGuard.posixDescription(code))")
+                return
+            case .regularFile:
+                let parent = (normalizedTarget as NSString).deletingLastPathComponent
+                _ = tryUnlink(normalizedTarget, parentDir: parent)
+                return
+            case .directory:
+                break
+            }
+
+            // Iterative post-order traversal so deep directory trees never overflow the stack.
+            var stack: [(path: String, expanded: Bool)] = [(normalizedTarget, false)]
+            while let current = stack.popLast() {
+                guard SafePathGuard.isStrictlyInsidePath(current.path, rootPath: normalizedAllowed) else {
+                    blockedOutOfScope += 1
+                    continue
+                }
+
+                if current.expanded {
+                    let parent = (current.path as NSString).deletingLastPathComponent
+                    _ = tryRmdir(current.path, parentDir: parent)
+                    continue
+                }
+
+                guard let dir = opendir(current.path) else {
+                    let err = errno
+                    if err == EACCES || err == EPERM {
+                        _ = chmod(current.path, 0o755)
+                        if let retryDir = opendir(current.path) {
+                            var childNames: [String] = []
+                            while let entry = readdir(retryDir) {
+                                if let name = SafePathGuard.entryName(from: entry) {
+                                    childNames.append(name)
+                                }
+                            }
+                            closedir(retryDir)
+                            stack.append((current.path, true))
+                            for name in childNames {
+                                let childPath = current.path + "/" + name
+                                switch SafePathGuard.lstatPath(childPath) {
+                                case .symlink, .other: skippedSymlinks += 1
+                                case .missing: break
+                                case .denied(let code), .error(let code):
+                                    recordFailure("\(name): \(SafePathGuard.posixDescription(code))")
+                                case .regularFile:
+                                    _ = tryUnlink(childPath, parentDir: current.path)
+                                case .directory:
+                                    stack.append((childPath, false))
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    recordFailure("\(URL(fileURLWithPath: current.path).lastPathComponent): \(SafePathGuard.posixDescription(err))")
+                    continue
+                }
+
+                var childNames: [String] = []
+                while let entry = readdir(dir) {
+                    if let name = SafePathGuard.entryName(from: entry) {
+                        childNames.append(name)
+                    }
+                }
+                closedir(dir)
+
+                stack.append((current.path, true))
+                for name in childNames {
+                    let childPath = current.path + "/" + name
+                    guard SafePathGuard.isStrictlyInsidePath(childPath, rootPath: normalizedAllowed) else {
+                        blockedOutOfScope += 1
+                        continue
+                    }
+                    switch SafePathGuard.lstatPath(childPath) {
+                    case .symlink, .other:
+                        skippedSymlinks += 1
+                    case .missing:
+                        break
+                    case .denied(let code), .error(let code):
+                        recordFailure("\(name): \(SafePathGuard.posixDescription(code))")
+                    case .regularFile:
+                        _ = tryUnlink(childPath, parentDir: current.path)
+                    case .directory:
+                        stack.append((childPath, false))
+                    }
+                }
             }
         }
 
         for item in items {
-            // Hard allowlist check: must be strictly inside <container>/Library/Caches or <container>/tmp.
+            // Hard allowlist check: must be strictly inside a verified cache/tmp root of its owning container.
             guard SafePathGuard.isValidAllowedRoot(item.canonicalRootURL, forContainer: item.canonicalContainerURL, kind: item.rootKind),
                   SafePathGuard.isStrictlyInside(item.targetURL, root: item.canonicalRootURL) else {
                 blockedOutOfScope += 1
                 continue
             }
-            _ = deleteRecursive(entry: item.targetURL, allowedRoot: item.canonicalRootURL)
+            deleteSubtree(targetPath: item.targetURL.path, allowedRootPath: item.canonicalRootURL.path)
         }
 
         // Re-scan after deletion to report verified remaining size.
@@ -907,6 +1283,7 @@ private enum CacheCleaner {
 
         let report = CacheDeleteReport(
             deletedFiles: deletedFiles,
+            deletedDirectories: deletedDirectories,
             skippedSymlinks: skippedSymlinks,
             blockedOutOfScope: blockedOutOfScope,
             failedItems: failedItems,
@@ -915,6 +1292,74 @@ private enum CacheCleaner {
             bytesAfter: bytesAfter
         )
         return (report, rescan)
+    }
+
+    static func cleanSelfCaches() -> (deletedFiles: Int, failedItems: Int, bytesBefore: Int64, bytesAfter: Int64, sampleError: String?) {
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let fm = FileManager.default
+        let cacheURL = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? homeURL.appendingPathComponent("Library/Caches", isDirectory: true)
+        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+
+        var roots: [URL] = []
+        var seen = Set<String>()
+        for url in [cacheURL, tmpURL] {
+            let canonical = SafePathGuard.canonicalURL(url)
+            if seen.insert(canonical.path).inserted {
+                roots.append(canonical)
+            }
+        }
+
+        let bytesBefore = roots.reduce(Int64(0)) { $0 + CacheScanner.measureDirectorySummary(at: $1).bytes }
+        var deletedFiles = 0
+        var failedItems = 0
+        var sampleError: String?
+
+        URLCache.shared.removeAllCachedResponses()
+
+        for root in roots {
+            let rootPath = SafePathGuard.normalizedPath(root.path)
+            guard let dir = opendir(rootPath) else { continue }
+            var names: [String] = []
+            while let entry = readdir(dir) {
+                if let name = SafePathGuard.entryName(from: entry) { names.append(name) }
+            }
+            closedir(dir)
+
+            for name in names {
+                let childPath = rootPath + "/" + name
+                guard SafePathGuard.isStrictlyInsidePath(childPath, rootPath: rootPath) else { continue }
+                let childURL = URL(fileURLWithPath: childPath)
+                let stat = SafePathGuard.lstatPath(childPath)
+                switch stat {
+                case .symlink, .missing, .other:
+                    continue
+                case .denied(let code), .error(let code):
+                    failedItems += 1
+                    sampleError = sampleError ?? SafePathGuard.posixDescription(code)
+                case .regularFile:
+                    if unlink(childPath) == 0 {
+                        deletedFiles += 1
+                    } else {
+                        let err = errno
+                        failedItems += 1
+                        sampleError = sampleError ?? SafePathGuard.posixDescription(err)
+                    }
+                case .directory:
+                    do {
+                        let subCount = CacheScanner.measureDirectorySummary(at: childURL).files
+                        try fm.removeItem(at: childURL)
+                        deletedFiles += subCount
+                    } catch {
+                        failedItems += 1
+                        sampleError = sampleError ?? error.localizedDescription
+                    }
+                }
+            }
+        }
+
+        let bytesAfter = roots.reduce(Int64(0)) { $0 + CacheScanner.measureDirectorySummary(at: $1).bytes }
+        return (deletedFiles, failedItems, bytesBefore, bytesAfter, sampleError)
     }
 }
 
@@ -951,6 +1396,7 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
     private let diagnosticsLabel = makeLabel("", size: 11, color: .tertiaryLabel)
     private let filterControl = UISegmentedControl(items: ["Tất cả", "Người dùng", "Hệ thống"])
     private let searchBar = UISearchBar()
+    private let selectWithCacheButton = UIButton(type: .system)
     private let selectVisibleButton = UIButton(type: .system)
     private let clearSelectionButton = UIButton(type: .system)
     private let showHiddenButton = UIButton(type: .system)
@@ -1001,16 +1447,17 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
         table.dataSource = self
         table.delegate = self
         table.rowHeight = UITableView.automaticDimension
-        table.estimatedRowHeight = 60
+        table.estimatedRowHeight = 62
 
-        configureCompactButton(selectVisibleButton, title: "Chọn đang hiện", action: #selector(selectVisible))
+        configureCompactButton(selectWithCacheButton, title: "Chọn có cache", action: #selector(selectAppsWithCache))
+        configureCompactButton(selectVisibleButton, title: "Chọn hết", action: #selector(selectVisible))
         configureCompactButton(clearSelectionButton, title: "Bỏ chọn", action: #selector(clearSelection))
-        configureCompactButton(showHiddenButton, title: "Hiện app ẩn", action: #selector(toggleHiddenApps))
+        configureCompactButton(showHiddenButton, title: "Hiện ẩn", action: #selector(toggleHiddenApps))
         updateShowHiddenButton()
 
-        let actionsRow = UIStackView(arrangedSubviews: [selectVisibleButton, clearSelectionButton, UIView(), showHiddenButton])
+        let actionsRow = UIStackView(arrangedSubviews: [selectWithCacheButton, selectVisibleButton, clearSelectionButton, UIView(), showHiddenButton])
         actionsRow.axis = .horizontal
-        actionsRow.spacing = 8
+        actionsRow.spacing = 6
         actionsRow.alignment = .center
 
         let statusRow = UIStackView(arrangedSubviews: [activityIndicator, statusLabel])
@@ -1061,10 +1508,10 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
     private func configureCompactButton(_ button: UIButton, title: String, action: Selector) {
         var config = UIButton.Configuration.plain()
         config.title = title
-        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 3, bottom: 4, trailing: 3)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var outgoing = incoming
-            outgoing.font = .systemFont(ofSize: 13, weight: .medium)
+            outgoing.font = .systemFont(ofSize: 12, weight: .medium)
             return outgoing
         }
         button.configuration = config
@@ -1077,26 +1524,32 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
 
     private func updateShowHiddenButton() {
         var config = showHiddenButton.configuration ?? .plain()
-        config.title = showHiddenApps ? "Đang hiện app ẩn" : "Hiện app ẩn"
+        config.title = showHiddenApps ? "Đang hiện ẩn" : "Hiện ẩn"
         config.baseForegroundColor = showHiddenApps ? .systemOrange : .secondaryLabel
         showHiddenButton.configuration = config
     }
 
     private func updateActionButtons() {
         let count = selectedIDs.count
+        let selectedBytes = selectedIDs.reduce(Int64(0)) { $0 + (scanStatuses[$1]?.readableBytes ?? 0) }
         var config = deepScanButton.configuration ?? .filled()
-        config.title = count > 0 ? "Quét sâu & xoá (\(count) app)" : "Chọn ứng dụng để quét sâu"
+        if count > 0 {
+            config.title = "Quét sâu & xoá (\(count) app · ~\(formatBytes(selectedBytes)))"
+        } else {
+            config.title = "Chọn ứng dụng để quét sâu & xoá"
+        }
         deepScanButton.configuration = config
         deepScanButton.isEnabled = count > 0
         clearSelectionButton.isEnabled = count > 0
         selectVisibleButton.isEnabled = !filteredApps.isEmpty
+        selectWithCacheButton.isEnabled = filteredApps.contains { (scanStatuses[$0.bundleID]?.readableBytes ?? 0) > 0 }
     }
 
     @objc private func reloadInventoryAndScan() {
         let token = scanToken.next()
         scanQueue.cancelAllOperations()
         activityIndicator.startAnimating()
-        statusLabel.text = "Đang liệt kê ứng dụng đã cài…"
+        statusLabel.text = "Đang liệt kê ứng dụng đã cài & kiểm tra quyền…"
         diagnosticsLabel.text = ""
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1110,7 +1563,7 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
                     let validIDs = Set(snapshot.apps.map(\.bundleID))
                     self.selectedIDs.formIntersection(validIDs)
                     self.scanStatuses = Dictionary(uniqueKeysWithValues: snapshot.apps.map { app in
-                        (app.bundleID, app.containerURL == nil ? .noContainer : .pending)
+                        (app.bundleID, app.hasAnyContainer ? .pending : .noContainer)
                     })
                     self.diagnosticsLabel.text = snapshot.diagnostics
                     self.applyFilterAndSort(reloadTable: true)
@@ -1131,11 +1584,16 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func startOverviewScans(for apps: [InstalledApp], token: Int) {
-        let targets = apps.filter { $0.containerURL != nil }
+        let targets = apps.filter { $0.hasAnyContainer }
         guard !targets.isEmpty else {
             refreshOverviewBanner()
             return
         }
+
+        for app in targets {
+            scanStatuses[app.bundleID] = .pending
+        }
+        refreshOverviewBanner()
 
         var pendingRefresh = false
         let flushUI: () -> Void = { [weak self] in
@@ -1150,7 +1608,12 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
             op.addExecutionBlock { [weak self, weak op] in
                 guard op?.isCancelled == false,
                       self?.scanToken.current() == token else { return }
-                let status = CacheScanner.scanOverview(for: app)
+                let status = CacheScanner.scanOverview(for: app) { [weak self, weak op] in
+                    guard let self, let op else { return true }
+                    return op.isCancelled || self.scanToken.current() != token
+                }
+                guard op?.isCancelled == false,
+                      self?.scanToken.current() == token else { return }
                 DispatchQueue.main.async {
                     guard let self, self.scanToken.current() == token else { return }
                     self.scanStatuses[app.bundleID] = status
@@ -1162,7 +1625,7 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
                         flushUI()
                     } else if !pendingRefresh {
                         pendingRefresh = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: flushUI)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: flushUI)
                     }
                 }
             }
@@ -1171,7 +1634,7 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func refreshOverviewBanner() {
-        let withContainer = allApps.filter { $0.containerURL != nil }
+        let withContainer = allApps.filter { $0.hasAnyContainer }
         guard !withContainer.isEmpty else {
             activityIndicator.stopAnimating()
             statusLabel.text = "Phát hiện \(allApps.count) app nhưng chưa app nào có container URL."
@@ -1180,6 +1643,7 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
 
         var done = 0
         var readable = 0
+        var withCache = 0
         var denied = 0
         var failed = 0
         var totalBytes: Int64 = 0
@@ -1191,6 +1655,7 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
             case .readable(let summary):
                 done += 1
                 readable += 1
+                if summary.bytes > 0 { withCache += 1 }
                 totalBytes += summary.bytes
             case .denied:
                 done += 1
@@ -1206,12 +1671,12 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
         let total = withContainer.count
         if done < total {
             activityIndicator.startAnimating()
-            statusLabel.text = "Đang quét cache \(done)/\(total) app · Tạm tính: \(formatBytes(totalBytes))"
+            statusLabel.text = "Đang quét \(done)/\(total) app · Tạm tính: \(formatBytes(totalBytes))"
         } else {
             activityIndicator.stopAnimating()
-            var summary = "Đã quét \(done) app · Đọc được: \(readable) · Từ chối quyền: \(denied)"
+            var summary = "Đã quét \(done) app · Đọc được: \(readable) (có cache: \(withCache)) · Từ chối: \(denied)"
             if failed > 0 { summary += " · Lỗi: \(failed)" }
-            summary += " · Tổng Library/Caches + tmp: \(formatBytes(totalBytes))"
+            summary += " · Tổng cache: \(formatBytes(totalBytes))"
             statusLabel.text = summary
         }
     }
@@ -1288,6 +1753,16 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
         applyFilterAndSort(reloadTable: true)
     }
 
+    @objc private func selectAppsWithCache() {
+        for app in filteredApps {
+            if (scanStatuses[app.bundleID]?.readableBytes ?? 0) > 0 {
+                selectedIDs.insert(app.bundleID)
+            }
+        }
+        updateActionButtons()
+        table.reloadData()
+    }
+
     @objc private func selectVisible() {
         for app in filteredApps {
             selectedIDs.insert(app.bundleID)
@@ -1336,9 +1811,10 @@ final class CacheViewController: UIViewController, UITableViewDataSource, UITabl
         cell.textLabel?.text = "\(app.name)\(titleSuffix)"
         cell.textLabel?.font = .systemFont(ofSize: 16, weight: .medium)
 
+        let groupInfo = app.groupContainerURLs.isEmpty ? "" : " · +\(app.groupContainerURLs.count) group"
         cell.detailTextLabel?.numberOfLines = 2
         cell.detailTextLabel?.font = .systemFont(ofSize: 12)
-        cell.detailTextLabel?.text = "\(app.bundleID) · \(app.category.rawValue) · v\(app.version)\n\(status.shortDescription)"
+        cell.detailTextLabel?.text = "\(app.bundleID) · \(app.category.rawValue) · \(app.containerSource)\(groupInfo)\n\(status.shortDescription)"
 
         switch status {
         case .readable(let summary):
@@ -1386,12 +1862,13 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
     private let onDidModifyCache: ([InstalledApp]) -> Void
 
     private let table = UITableView(frame: .zero, style: .insetGrouped)
-    private let statusLabel = makeLabel("Đang quét sâu Library/Caches và tmp…", size: 13, color: .secondaryLabel)
+    private let statusLabel = makeLabel("Đang quét sâu cache & tmp…", size: 13, color: .secondaryLabel)
     private let activityIndicator = UIActivityIndicatorView(style: .medium)
     private let selectAllButton = UIButton(type: .system)
     private let clearAllButton = UIButton(type: .system)
     private let deleteButton = UIButton(type: .system)
 
+    private let scanToken = ScanTokenBox()
     private var items: [DeepCacheItem] = []
     private var selectedItemIDs = Set<String>()
     private var isBusy = false
@@ -1405,6 +1882,10 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        scanToken.next()
     }
 
     override func viewDidLoad() {
@@ -1424,7 +1905,7 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
         statusRow.alignment = .center
 
         let safetyNote = makeLabel(
-            "Chỉ quét và xoá bên trong Library/Caches và tmp (loại trừ Documents, Preferences, Application Support, Keychain, Cookies, HTTPStorages). Bỏ qua symlink.",
+            "Chỉ quét & xoá: Library/Caches, tmp, SplashBoard/Snapshots và AppGroup (Caches/tmp). Loại trừ Documents, Preferences, Application Support, Keychain, Cookies, HTTPStorages. Bỏ qua symlink.",
             size: 12,
             color: .secondaryLabel
         )
@@ -1515,15 +1996,20 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
                 parts.append("Bỏ qua \(outcome.totalSkippedSymlinks) symlink")
             }
             if outcome.totalInaccessible > 0 {
-                parts.append("\(outcome.totalInaccessible) lỗi đọc")
+                let errSuffix = outcome.sampleError.map { " (\($0))" } ?? ""
+                parts.append("\(outcome.totalInaccessible) lỗi đọc\(errSuffix)")
             }
             statusLabel.text = parts.joined(separator: " · ")
         }
 
         if outcome.items.isEmpty {
-            let emptyText = !outcome.deniedApps.isEmpty
-                ? "Không có quyền đọc container của: \(outcome.deniedApps.joined(separator: ", "))."
-                : "Không còn mục cache nào trong Library/Caches hoặc tmp của các ứng dụng đã chọn."
+            let emptyText: String
+            if !outcome.deniedApps.isEmpty {
+                let errDetail = outcome.sampleError.map { "\nChi tiết: \($0)" } ?? ""
+                emptyText = "Không có quyền đọc container của: \(outcome.deniedApps.joined(separator: ", ")).\(errDetail)"
+            } else {
+                emptyText = "Không còn mục cache nào trong các thư mục an toàn của ứng dụng đã chọn."
+            }
             let label = makeLabel(emptyText, size: 14, color: .secondaryLabel)
             label.textAlignment = .center
             label.translatesAutoresizingMaskIntoConstraints = true
@@ -1538,6 +2024,7 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
 
     @objc private func runDeepScan() {
         guard !isBusy else { return }
+        let token = scanToken.next()
         isBusy = true
         activityIndicator.startAnimating()
         statusLabel.text = "Đang quét sâu \(targetApps.count) ứng dụng…"
@@ -1545,9 +2032,12 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
 
         let apps = targetApps
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = CacheScanner.deepScan(apps: apps)
+            let outcome = CacheScanner.deepScan(apps: apps) { [weak self] in
+                guard let self else { return true }
+                return self.scanToken.current() != token
+            }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.scanToken.current() == token else { return }
                 self.isBusy = false
                 self.activityIndicator.stopAnimating()
                 self.applyDeepScanOutcome(outcome, selectAll: true)
@@ -1579,7 +2069,7 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
         Ứng dụng: \(uniqueApps)
         Mục cache: \(targets.count) (\(totalFiles) tệp)
         Ước tính: \(formatBytes(totalBytes))
-        Phạm vi: chỉ xoá nội dung bên trong Library/Caches và tmp.
+        Phạm vi: Library/Caches, tmp, SplashBoard/Snapshots và AppGroup (Caches/tmp).
 
         Một số ứng dụng có thể tải lại dữ liệu mạng hoặc mất dữ liệu tạm; ứng dụng khác sẽ không bị ép đóng.
         """
@@ -1609,7 +2099,7 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
                 var summaryLines: [String] = [
                     "Trước xoá: \(formatBytes(report.bytesBefore)) → Sau quét lại: \(formatBytes(report.bytesAfter))",
                     "Ước tính đã giải phóng: \(formatBytes(report.estimatedFreed))",
-                    "Đã xoá: \(report.deletedFiles) tệp"
+                    "Đã xoá: \(report.deletedFiles) tệp · \(report.deletedDirectories) thư mục"
                 ]
                 if report.skippedSymlinks > 0 {
                     summaryLines.append("Bỏ qua (symlink/không phải file thường): \(report.skippedSymlinks)")
@@ -1622,12 +2112,21 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
                     summaryLines.append("Không xoá được/đang khoá: \(report.failedItems)\(errDetail)")
                 }
 
-                let statusText = "Hoàn tất · Đã xoá \(report.deletedFiles) tệp · Giải phóng ~\(formatBytes(report.estimatedFreed)) · Còn lại: \(formatBytes(report.bytesAfter))"
+                let alertTitle: String
+                let statusText: String
+                if report.deletedFiles == 0 && report.deletedDirectories == 0 && report.failedItems > 0 {
+                    alertTitle = "Không xoá được do quyền/khoá tệp"
+                    statusText = "Thất bại · 0 tệp xoá · \(report.failedItems) lỗi · Còn lại: \(formatBytes(report.bytesAfter))"
+                } else {
+                    alertTitle = "Kết quả xoá & quét lại"
+                    statusText = "Hoàn tất · Đã xoá \(report.deletedFiles) tệp · Giải phóng ~\(formatBytes(report.estimatedFreed)) · Còn lại: \(formatBytes(report.bytesAfter))"
+                }
+
                 self.applyDeepScanOutcome(rescan, selectAll: false, customStatus: statusText)
                 self.onDidModifyCache(apps)
 
                 let resultAlert = UIAlertController(
-                    title: "Kết quả xoá & quét lại",
+                    title: alertTitle,
                     message: summaryLines.joined(separator: "\n"),
                     preferredStyle: .alert
                 )
@@ -1653,7 +2152,12 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
 
     private func configureCell(_ cell: UITableViewCell, with item: DeepCacheItem) {
         cell.imageView?.image = UIImage(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
-        cell.imageView?.tintColor = item.rootKind == .tmp ? .systemOrange : .systemBlue
+        switch item.rootKind {
+        case .tmp, .groupTmp: cell.imageView?.tintColor = .systemOrange
+        case .snapshots: cell.imageView?.tintColor = .systemPurple
+        case .groupCaches: cell.imageView?.tintColor = .systemTeal
+        case .caches: cell.imageView?.tintColor = .systemBlue
+        }
         cell.textLabel?.text = "\(item.appName) — \(item.displayName)"
         cell.textLabel?.font = .systemFont(ofSize: 15, weight: .medium)
         cell.detailTextLabel?.numberOfLines = 2
