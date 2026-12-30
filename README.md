@@ -7,8 +7,8 @@
 - [x] UIKit app scaffold, deployment target iOS 16.3.
 - [x] Màn hình tổng quan dung lượng bằng API hệ thống.
 - [x] Màn hình RAM: đo resident memory của tiến trình và chỉ số khả dụng do iOS cung cấp.
-- [x] GitHub Actions workflow đóng gói IPA unsigned dạng Payload, Artifact và GitHub Release.
-- [ ] Build thành công trên GitHub Actions và kiểm tra IPA.
+- [x] Cấu hình Codemagic đóng gói IPA unsigned dạng Payload và Artifact (tạm thời).
+- [ ] Build thành công trên Codemagic và kiểm tra IPA.
 - [ ] Kiểm thử cài đặt/chạy trên iPhone iOS 16.3 bằng TrollStore.
 - [ ] Xác minh entitlement và quyền truy cập container ứng dụng khác trên thiết bị đích.
 - [ ] Chỉ sau khi xác minh mới triển khai xoá cache ứng dụng khác.
@@ -32,4 +32,4 @@ Hiện dùng cấu hình [codemagic.yaml](codemagic.yaml). Thêm repository này
 - iOS 16.3
 - UIKit
 - TrollStore-compatible unsigned IPA packaging
-- GitHub Actions macOS runner
+- Codemagic macOS M2 runner (tạm thời; GitHub Actions workflow được giữ để khôi phục)
