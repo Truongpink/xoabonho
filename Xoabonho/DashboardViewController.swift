@@ -2188,46 +2188,407 @@ final class CacheDeepScanViewController: UIViewController, UITableViewDataSource
 
 // MARK: - RAM Tab
 
+private func formatMemoryBytes(_ bytes: UInt64) -> String {
+    let clamped = bytes > UInt64(Int64.max) ? Int64.max : Int64(bytes)
+    return ByteCountFormatter.string(fromByteCount: clamped, countStyle: .memory)
+}
+
+private struct SystemMemorySnapshot {
+    let totalPhysical: UInt64
+    let active: UInt64
+    let inactive: UInt64
+    let wired: UInt64
+    let compressed: UInt64
+    let free: UInt64
+    let speculative: UInt64
+    let purgeable: UInt64
+    let fileCache: UInt64
+    let processResident: UInt64
+    let processFootprint: UInt64
+    let processAvailable: UInt64
+    let urlCacheMemory: UInt64
+    let urlCacheDisk: UInt64
+    let selfDiskCache: Int64
+    let selfDiskFiles: Int
+    let hostVMError: kern_return_t?
+
+    var usedBytes: UInt64 {
+        active &+ wired &+ compressed
+    }
+
+    var freeAndSpeculative: UInt64 {
+        free &+ speculative
+    }
+
+    var usageRatio: Float {
+        guard totalPhysical > 0 else { return 0 }
+        return min(1.0, max(0.0, Float(Double(usedBytes) / Double(totalPhysical))))
+    }
+
+    static func capture(includeDiskCache: Bool, selfDiskCache: Int64 = 0, selfDiskFiles: Int = 0) -> SystemMemorySnapshot {
+        let totalPhysical = ProcessInfo.processInfo.physicalMemory
+
+        var active: UInt64 = 0
+        var inactive: UInt64 = 0
+        var wired: UInt64 = 0
+        var compressed: UInt64 = 0
+        var free: UInt64 = 0
+        var speculative: UInt64 = 0
+        var purgeable: UInt64 = 0
+        var fileCache: UInt64 = 0
+        var hostVMError: kern_return_t?
+
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+
+        var pageSize: vm_size_t = 0
+        let pageResult = host_page_size(host, &pageSize)
+        var vmStats = vm_statistics64_data_t()
+        var vmCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let vmResult = withUnsafeMutablePointer(to: &vmStats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &vmCount)
+            }
+        }
+
+        if pageResult == KERN_SUCCESS && vmResult == KERN_SUCCESS {
+            let page = UInt64(pageSize)
+            active = UInt64(vmStats.active_count) &* page
+            inactive = UInt64(vmStats.inactive_count) &* page
+            wired = UInt64(vmStats.wire_count) &* page
+            compressed = UInt64(vmStats.compressor_page_count) &* page
+            free = UInt64(vmStats.free_count) &* page
+            speculative = UInt64(vmStats.speculative_count) &* page
+            purgeable = UInt64(vmStats.purgeable_count) &* page
+            fileCache = UInt64(vmStats.external_page_count) &* page
+        } else {
+            hostVMError = vmResult != KERN_SUCCESS ? vmResult : pageResult
+        }
+
+        var basicInfo = mach_task_basic_info()
+        var basicCount = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.stride / MemoryLayout<integer_t>.stride)
+        let basicResult = withUnsafeMutablePointer(to: &basicInfo) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(basicCount)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &basicCount)
+            }
+        }
+        let resident: UInt64 = basicResult == KERN_SUCCESS ? UInt64(basicInfo.resident_size) : 0
+
+        var taskVM = task_vm_info_data_t()
+        var taskVMCount = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let taskVMResult = withUnsafeMutablePointer(to: &taskVM) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(taskVMCount)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &taskVMCount)
+            }
+        }
+        let footprint: UInt64 = taskVMResult == KERN_SUCCESS ? UInt64(taskVM.phys_footprint) : resident
+
+        let available = UInt64(os_proc_available_memory())
+        let urlMem = UInt64(max(0, URLCache.shared.currentMemoryUsage))
+        let urlDisk = UInt64(max(0, URLCache.shared.currentDiskUsage))
+
+        var diskBytes = selfDiskCache
+        var diskFiles = selfDiskFiles
+        if includeDiskCache {
+            let fm = FileManager.default
+            let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            let cacheURL = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? homeURL.appendingPathComponent("Library/Caches", isDirectory: true)
+            let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            var seen = Set<String>()
+            var bytesAcc: Int64 = 0
+            var filesAcc = 0
+            for url in [cacheURL, tmpURL] {
+                let canonical = SafePathGuard.canonicalURL(url)
+                guard seen.insert(canonical.path).inserted else { continue }
+                let summary = CacheScanner.measureDirectorySummary(at: canonical)
+                bytesAcc += summary.bytes
+                filesAcc += summary.files
+            }
+            diskBytes = bytesAcc
+            diskFiles = filesAcc
+        }
+
+        return SystemMemorySnapshot(
+            totalPhysical: totalPhysical,
+            active: active,
+            inactive: inactive,
+            wired: wired,
+            compressed: compressed,
+            free: free,
+            speculative: speculative,
+            purgeable: purgeable,
+            fileCache: fileCache,
+            processResident: resident,
+            processFootprint: footprint,
+            processAvailable: available,
+            urlCacheMemory: urlMem,
+            urlCacheDisk: urlDisk,
+            selfDiskCache: diskBytes,
+            selfDiskFiles: diskFiles,
+            hostVMError: hostVMError
+        )
+    }
+}
+
+private func releaseProcessMallocPressure() -> Int {
+    typealias MallocReliefFn = @convention(c) (UnsafeMutableRawPointer?, Int) -> Int
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "malloc_zone_pressure_relief") else {
+        return 0
+    }
+    let fn = unsafeBitCast(sym, to: MallocReliefFn.self)
+    return fn(nil, 0)
+}
+
 final class MemoryViewController: UIViewController {
-    private let details = makeLabel("Đang đo bộ nhớ tiến trình…", size: 18, weight: .medium)
+    private let scrollView = UIScrollView()
+    private let usageProgress = UIProgressView(progressViewStyle: .default)
+    private let headlineLabel = makeLabel("Đang đo RAM & bộ nhớ đệm…", size: 17, weight: .semibold)
+    private let systemDetailsLabel = makeLabel("", size: 14, color: .label)
+    private let processDetailsLabel = makeLabel("", size: 14, color: .label)
+    private let lastActionLabel = makeLabel("Chưa chạy dọn dẹp trong phiên này.", size: 13, color: .secondaryLabel)
+    private let cleanButton = UIButton(type: .system)
+    private let openCacheTabButton = UIButton(type: .system)
+    private let activityIndicator = UIActivityIndicatorView(style: .medium)
+
+    private var refreshTimer: Timer?
+    private var isCleaning = false
+    private var lastSelfDiskBytes: Int64 = 0
+    private var lastSelfDiskFiles = 0
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "RAM"
         view.backgroundColor = .systemGroupedBackground
-        let refresh = UIButton(type: .system)
-        refresh.setTitle("Cập nhật số liệu", for: .normal)
-        refresh.addTarget(self, action: #selector(refreshStats), for: .touchUpInside)
-        let stack = UIStackView(arrangedSubviews: [
-            makeLabel("Theo dõi bộ nhớ", size: 24, weight: .bold),
-            details,
-            refresh,
-            makeLabel("iOS tự quản lý RAM toàn hệ thống. Không ép đóng app khác hoặc giả lập giải phóng RAM.", size: 14, color: .secondaryLabel)
-        ])
-        stack.axis = .vertical
-        stack.spacing = 18
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .refresh,
+            target: self,
+            action: #selector(refreshAllStats)
+        )
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 28)
+            scrollView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
         ])
-        refreshStats()
+
+        usageProgress.trackTintColor = .systemFill
+        usageProgress.progressTintColor = .systemBlue
+        usageProgress.heightAnchor.constraint(equalToConstant: 8).isActive = true
+        usageProgress.layer.cornerRadius = 4
+        usageProgress.clipsToBounds = true
+
+        let headerRow = UIStackView(arrangedSubviews: [headlineLabel, activityIndicator])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 8
+        headerRow.alignment = .center
+
+        let systemCard = makeCard(title: "RAM hệ thống (host_statistics64)", arranged: [headerRow, usageProgress, systemDetailsLabel])
+        let processCard = makeCard(title: "Bộ nhớ & cache của Xoabonho", arranged: [processDetailsLabel, lastActionLabel])
+
+        var cleanConfig = UIButton.Configuration.filled()
+        cleanConfig.baseBackgroundColor = .systemBlue
+        cleanConfig.cornerStyle = .medium
+        cleanConfig.title = "Dọn cache & trả RAM đệm Xoabonho"
+        cleanButton.configuration = cleanConfig
+        cleanButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        cleanButton.addTarget(self, action: #selector(cleanSelfCacheAndMemory), for: .touchUpInside)
+
+        var cacheTabConfig = UIButton.Configuration.tinted()
+        cacheTabConfig.cornerStyle = .medium
+        cacheTabConfig.title = "Mở tab Cache để quét & xoá cache app khác"
+        openCacheTabButton.configuration = cacheTabConfig
+        openCacheTabButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        openCacheTabButton.addTarget(self, action: #selector(switchToCacheTab), for: .touchUpInside)
+
+        let noteLabel = makeLabel(
+            "Lưu ý: iOS tự quản lý RAM toàn hệ thống (VM compressor & Jetsam) và không cho phép ép đóng app khác hoặc giải phóng RAM của tiến trình khác. Nút dọn phía trên xoá thật URLCache, Library/Caches, tmp của Xoabonho và gọi malloc_zone_pressure_relief để trả heap rảnh về nhân iOS.",
+            size: 13,
+            color: .secondaryLabel
+        )
+
+        let contentStack = UIStackView(arrangedSubviews: [
+            systemCard,
+            processCard,
+            cleanButton,
+            openCacheTabButton,
+            noteLabel
+        ])
+        contentStack.axis = .vertical
+        contentStack.spacing = 14
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        scrollView.addSubview(contentStack)
+        NSLayoutConstraint.activate([
+            contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            contentStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
+            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 16),
+            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
+            contentStack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32)
+        ])
+
+        refreshAllStats()
     }
-    @objc private func refreshStats() {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refreshAllStats()
+        startTimer()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopTimer()
+    }
+
+    deinit {
+        stopTimer()
+    }
+
+    private func makeCard(title: String, arranged: [UIView]) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .secondarySystemGroupedBackground
+        container.layer.cornerRadius = 14
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let header = makeLabel(title, size: 13, weight: .semibold, color: .secondaryLabel)
+        let stack = UIStackView(arrangedSubviews: [header] + arranged)
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14)
+        ])
+        return container
+    }
+
+    private func startTimer() {
+        stopTimer()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, !self.isCleaning else { return }
+            let snap = SystemMemorySnapshot.capture(
+                includeDiskCache: false,
+                selfDiskCache: self.lastSelfDiskBytes,
+                selfDiskFiles: self.lastSelfDiskFiles
+            )
+            self.render(snapshot: snap)
+        }
+    }
+
+    private func stopTimer() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
+    @objc private func refreshAllStats() {
+        guard !isCleaning else { return }
+        activityIndicator.startAnimating()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let snap = SystemMemorySnapshot.capture(includeDiskCache: true)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activityIndicator.stopAnimating()
+                self.lastSelfDiskBytes = snap.selfDiskCache
+                self.lastSelfDiskFiles = snap.selfDiskFiles
+                self.render(snapshot: snap)
             }
         }
-        guard result == KERN_SUCCESS else {
-            details.text = "Không đọc được RAM của tiến trình."
-            return
+    }
+
+    private func render(snapshot: SystemMemorySnapshot) {
+        let total = formatMemoryBytes(snapshot.totalPhysical)
+        if let err = snapshot.hostVMError {
+            headlineLabel.text = "Tổng RAM vật lý: \(total)"
+            usageProgress.setProgress(0, animated: false)
+            systemDetailsLabel.text = "Không đọc được host_statistics64 (kern_return_t = \(err))."
+        } else {
+            let pct = Int((snapshot.usageRatio * 100).rounded())
+            headlineLabel.text = "Đang dùng: \(formatMemoryBytes(snapshot.usedBytes)) / \(total) (\(pct)%)"
+            usageProgress.setProgress(snapshot.usageRatio, animated: true)
+            usageProgress.progressTintColor = snapshot.usageRatio > 0.85 ? .systemRed : (snapshot.usageRatio > 0.7 ? .systemOrange : .systemBlue)
+
+            systemDetailsLabel.text = [
+                "Active (đang hoạt động): \(formatMemoryBytes(snapshot.active))",
+                "Wired (nhân iOS giữ): \(formatMemoryBytes(snapshot.wired))",
+                "Compressed (đã nén): \(formatMemoryBytes(snapshot.compressed))",
+                "Inactive (tạm nghỉ): \(formatMemoryBytes(snapshot.inactive))",
+                "Free + Speculative (trống): \(formatMemoryBytes(snapshot.freeAndSpeculative))",
+                "File Cache (external pages): \(formatMemoryBytes(snapshot.fileCache))",
+                "Purgeable (hệ thống tự dọn được): \(formatMemoryBytes(snapshot.purgeable))"
+            ].joined(separator: "\n")
         }
-        let resident = ByteCountFormatter.string(fromByteCount: Int64(info.resident_size), countStyle: .memory)
-        let available = os_proc_available_memory()
-        details.text = "RAM resident của Xoabonho: \(resident)\nBộ nhớ app còn có thể cấp phát: \(ByteCountFormatter.string(fromByteCount: Int64(available), countStyle: .memory))\nKhông phải RAM trống toàn hệ thống."
+
+        processDetailsLabel.text = [
+            "Physical footprint (Jetsam): \(formatMemoryBytes(snapshot.processFootprint))",
+            "RAM resident của Xoabonho: \(formatMemoryBytes(snapshot.processResident))",
+            "Còn có thể cấp phát (app): \(formatMemoryBytes(snapshot.processAvailable))",
+            "URLCache (RAM / ổ đĩa): \(formatMemoryBytes(snapshot.urlCacheMemory)) / \(formatMemoryBytes(snapshot.urlCacheDisk))",
+            "Cache ổ đĩa riêng (Caches + tmp): \(formatBytes(snapshot.selfDiskCache)) (\(snapshot.selfDiskFiles) tệp)"
+        ].joined(separator: "\n")
+    }
+
+    @objc private func switchToCacheTab() {
+        tabBarController?.selectedIndex = 1
+    }
+
+    @objc private func cleanSelfCacheAndMemory() {
+        guard !isCleaning else { return }
+        isCleaning = true
+        cleanButton.isEnabled = false
+        navigationItem.rightBarButtonItem?.isEnabled = false
+        activityIndicator.startAnimating()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let before = SystemMemorySnapshot.capture(includeDiskCache: true)
+            let diskResult = CacheCleaner.cleanSelfCaches()
+            let reclaimedHeap = releaseProcessMallocPressure()
+            let after = SystemMemorySnapshot.capture(includeDiskCache: true)
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isCleaning = false
+                self.cleanButton.isEnabled = true
+                self.navigationItem.rightBarButtonItem?.isEnabled = true
+                self.activityIndicator.stopAnimating()
+
+                self.lastSelfDiskBytes = after.selfDiskCache
+                self.lastSelfDiskFiles = after.selfDiskFiles
+                self.render(snapshot: after)
+
+                let freedDisk = max(0, diskResult.bytesBefore - diskResult.bytesAfter)
+                let summaryLines = [
+                    "Cache ổ đĩa Xoabonho: \(formatBytes(diskResult.bytesBefore)) → \(formatBytes(diskResult.bytesAfter)) (giải phóng \(formatBytes(freedDisk)), xoá \(diskResult.deletedFiles) tệp)",
+                    "URLCache RAM: \(formatMemoryBytes(before.urlCacheMemory)) → \(formatMemoryBytes(after.urlCacheMemory))",
+                    "Footprint app: \(formatMemoryBytes(before.processFootprint)) → \(formatMemoryBytes(after.processFootprint))",
+                    "Resident app: \(formatMemoryBytes(before.processResident)) → \(formatMemoryBytes(after.processResident))",
+                    "Heap malloc_zone_pressure_relief: \(formatMemoryBytes(UInt64(max(0, reclaimedHeap))))",
+                    "RAM trống hệ thống: \(formatMemoryBytes(before.freeAndSpeculative)) → \(formatMemoryBytes(after.freeAndSpeculative))"
+                ]
+                var finalLines = summaryLines
+                if diskResult.failedItems > 0 {
+                    let errDetail = diskResult.sampleError.map { " (\($0))" } ?? ""
+                    finalLines.append("Tệp không xoá được/đang khoá: \(diskResult.failedItems)\(errDetail)")
+                }
+
+                self.lastActionLabel.text = "Lần dọn gần nhất: xoá \(diskResult.deletedFiles) tệp · giải phóng \(formatBytes(freedDisk)) cache riêng · footprint \(formatMemoryBytes(before.processFootprint)) → \(formatMemoryBytes(after.processFootprint))"
+
+                let alert = UIAlertController(
+                    title: "Kết quả dọn cache & RAM đệm",
+                    message: finalLines.joined(separator: "\n"),
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "Đóng", style: .default))
+                self.present(alert, animated: true)
+            }
+        }
     }
 }
