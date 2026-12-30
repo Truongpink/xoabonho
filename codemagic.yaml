@@ -1,0 +1,106 @@
+workflows:
+  xoabonho-trollstore-ipa:
+    name: Xoabonho TrollStore IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+
+    environment:
+      xcode: latest
+      vars:
+        PROJECT_FILE: "Xoabonho.xcodeproj"
+        SCHEME: "Xoabonho"
+        BUNDLE_ID: "com.shin.xoabonho"
+        MIN_IOS: "16.3"
+
+    # Manual builds only. Start from Codemagic > Start new build.
+    triggering:
+      events: []
+
+    scripts:
+      - name: Prepare versioned IPA name
+        script: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          import re
+          import urllib.request
+
+          url = "https://api.github.com/repos/Truongpink/xoabonho/tags?per_page=100"
+          request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "Codemagic-Xoabonho"})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              tags = json.load(response)
+          numbers = []
+          for item in tags:
+              match = re.fullmatch(r"xoabonho-(\\d+)", item.get("name", ""))
+              if match:
+                  numbers.append(int(match.group(1)))
+          next_number = max(numbers, default=0) + 1
+          ipa_name = f"xoabonho{next_number}.ipa"
+          with open(os.environ["CM_ENV"], "a") as env_file:
+              env_file.write(f"XOABONHO_VERSION={next_number}\\n")
+              env_file.write(f"XOABONHO_IPA_NAME={ipa_name}\\n")
+          print(f"IPA output: {ipa_name}")
+          PY
+
+      - name: Install ldid
+        script: |
+          set -euo pipefail
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
+          ldid -h 2>&1 | head -n 5 || true
+
+      - name: Build unsigned iOS app
+        script: |
+          set -euo pipefail
+          ENTITLEMENTS="$CM_BUILD_DIR/Resources/Xoabonho.entitlements"
+          test -s "$ENTITLEMENTS"
+          /usr/bin/plutil -lint "$ENTITLEMENTS"
+
+          xcodebuild \
+            -project "$CM_BUILD_DIR/$PROJECT_FILE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$CM_BUILD_DIR/.codemagic-derived-data" \
+            IPHONEOS_DEPLOYMENT_TARGET="$MIN_IOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_PATH="$CM_BUILD_DIR/.codemagic-derived-data/Build/Products/Release-iphoneos/Xoabonho.app"
+          BINARY_PATH="$APP_PATH/Xoabonho"
+          test -d "$APP_PATH"
+          test -s "$APP_PATH/Info.plist"
+          test -s "$BINARY_PATH"
+
+          MINIMUM_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist")
+          echo "Built app minimum iOS version: $MINIMUM_OS"
+          test "$MINIMUM_OS" = "$MIN_IOS"
+
+          ldid -S"$ENTITLEMENTS" "$BINARY_PATH"
+          EMBEDDED_ENTS="$CM_BUILD_DIR/embedded-entitlements.plist"
+          ldid -e "$BINARY_PATH" > "$EMBEDDED_ENTS"
+          test -s "$EMBEDDED_ENTS"
+          /usr/bin/plutil -lint "$EMBEDDED_ENTS"
+          /usr/bin/grep -Fq 'com.apple.private.security.no-sandbox' "$EMBEDDED_ENTS"
+          /usr/bin/grep -Fq 'com.apple.private.security.storage.AppDataContainers' "$EMBEDDED_ENTS"
+          /usr/bin/grep -Fq 'com.apple.private.coreservices.canmaplsdatabase' "$EMBEDDED_ENTS"
+
+          mkdir -p "$CM_BUILD_DIR/build/ipa/Payload"
+          /usr/bin/ditto "$APP_PATH" "$CM_BUILD_DIR/build/ipa/Payload/Xoabonho.app"
+          cd "$CM_BUILD_DIR/build/ipa"
+          /usr/bin/zip -qry "$XOABONHO_IPA_NAME" Payload
+          test -s "$XOABONHO_IPA_NAME"
+          /usr/bin/unzip -t "$XOABONHO_IPA_NAME"
+          /usr/bin/unzip -Z1 "$XOABONHO_IPA_NAME" > ipa-contents.txt
+          /usr/bin/grep -Fqx 'Payload/Xoabonho.app/Info.plist' ipa-contents.txt
+          /usr/bin/grep -Fqx 'Payload/Xoabonho.app/Xoabonho' ipa-contents.txt
+          rm -f ipa-contents.txt
+
+    artifacts:
+      - build/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - .codemagic-derived-data/Build/Products/Release-iphoneos/Xoabonho.app
